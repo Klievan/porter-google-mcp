@@ -1,0 +1,37 @@
+{
+  "name": "porter-google-mcp",
+  "version": "0.0.0",
+  "private": true,
+  "description": "A better Google Workspace MCP. Every inbox in one connector, and nothing leaves without your OK.",
+  "license": "Apache-2.0",
+  "author": "Ivan Herrera Olivares",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Klievan/porter-google-mcp.git"
+  },
+  "keywords": ["mcp", "model-context-protocol", "gmail", "google-calendar", "google-drive", "google-docs"],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "smoke": "sh scripts/smoke.sh",
+    "check": "bun run typecheck && bun run test && bun run build && bun run smoke",
+    "prepublishOnly": "bun run check"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.13",
+    "@types/node": "^22.0.0",
+    "typescript": "^7.0.2"
+  }
+}

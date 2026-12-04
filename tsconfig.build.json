@@ -1,0 +1,26 @@
+{
+  // What ships to npm. Two differences from tsconfig.json, both on purpose:
+  //
+  // - types is "node", not "bun". Porter is published for `npx` and plain
+  //   Node, and bun runs the source directly. With bun's types out of scope, a
+  //   `Bun.file()` or `import.meta.dir` in shipped code fails this build
+  //   instead of failing on someone else's machine. See "Runtime" under
+  //   Decided in docs/plan.md.
+  // - Tests are left out: they import bun:test and are not shipped.
+  //
+  // No source maps: they would point at src/, which is not published.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "noEmit": false,
+    "rootDir": "src",
+    "outDir": "dist",
+    "declaration": true,
+    // A failed build must not leave a half-written dist/ that a later
+    // publish or smoke run could pick up.
+    "noEmitOnError": true
+  },
+  // Both patterns bun test picks up. Anything else under src/ that imports
+  // bun:test will fail this build, which is the point.
+  "exclude": ["src/**/*.test.ts", "src/**/*.spec.ts"]
+}

@@ -1,0 +1,294 @@
+// ─── Google OAuth token management ──────────────────────────────────────────
+// Reads stored credentials and handles token refresh. No dependencies: plain
+// fetch, which Node and Bun both provide.
+//
+// The on-disk format is plain JSON, located by the env vars below.
+
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+
+// Refresh tokens are stored as plain JSON (0600, in a 0700 dir) for now.
+// Encrypted at rest is step 4 in docs/plan.md, together with account records
+// that name their OAuth client.
+const ACCOUNTS_FILE =
+  process.env.PORTER_ACCOUNTS_FILE ??
+  join(homedir(), ".config/porter-google-mcp/accounts.json");
+
+const CREDENTIALS_DIR =
+  process.env.PORTER_CREDENTIALS_DIR ??
+  join(homedir(), ".local/share/porter-google-mcp/credentials");
+
+const TOKEN_REFRESH_URL = "https://oauth2.googleapis.com/token";
+
+// ─── Account allowlist ──────────────────────────────────────────────────────
+// When set, restricts which Google accounts this process can read or write.
+// Two assistants can share one credentials directory on disk, say a work
+// assistant and a personal one, and the work one must not be able to reach
+// the personal mailbox just because the token file is readable.
+//
+// Format: comma-separated email addresses in the env var
+//   PORTER_ALLOWED_ACCOUNTS=you@work.example,team@work.example
+//
+// If unset, no restriction applies.
+
+function getAllowedAccounts(): Set<string> | null {
+  const raw = (process.env.PORTER_ALLOWED_ACCOUNTS ?? "").trim();
+  if (!raw) return null;
+  return new Set(raw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean));
+}
+
+function ensureAccountAllowed(email: string): void {
+  const allowed = getAllowedAccounts();
+  if (!allowed) return;
+  if (!allowed.has(email.toLowerCase())) {
+    throw new Error(
+      `Account ${email} is not in PORTER_ALLOWED_ACCOUNTS. ` +
+      `Allowed: ${[...allowed].join(", ")}.`,
+    );
+  }
+}
+
+export function isAccountAllowed(email: string): boolean {
+  const allowed = getAllowedAccounts();
+  if (!allowed) return true;
+  return allowed.has(email.toLowerCase());
+}
+
+// ─── Types ──────────────────────────────────────────────────────────────────
+
+interface StoredCredential {
+  type: string;
+  client_id: string;
+  client_secret: string;
+  refresh_token: string;
+  scopes?: string[];
+}
+
+interface AccountEntry {
+  email: string;
+  category?: string;
+  description?: string;
+}
+
+interface TokenCache {
+  accessToken: string;
+  expiresAt: number; // Unix ms
+}
+
+// ─── State ──────────────────────────────────────────────────────────────────
+
+const tokenCaches = new Map<string, TokenCache>();
+
+// ─── Public API ─────────────────────────────────────────────────────────────
+
+export async function listAccounts(): Promise<string[]> {
+  const raw = await readFile(ACCOUNTS_FILE, "utf-8");
+  const data = JSON.parse(raw) as { accounts: AccountEntry[] };
+  const all = data.accounts.map((a) => a.email);
+  const allowed = getAllowedAccounts();
+  if (!allowed) return all;
+  return all.filter((e) => allowed.has(e.toLowerCase()));
+}
+
+/**
+ * The credential file name encodes the address, and strips path separators
+ * first: the address comes from a grant or a tool argument, and must not be
+ * able to name a file outside the credentials directory.
+ *   you.name@example.com -> you_dot_name_at_example_dot_com.json
+ */
+export function credentialsFileName(email: string): string {
+  return email.replace(/[/\\]/g, "").replace(/@/g, "_at_").replace(/\./g, "_dot_") + ".json";
+}
+
+// The allowlist applies to the credential files too, not only to API calls:
+// loadCredentials hands back the refresh token itself, and saveCredentials
+// would let a restricted process plant one for an account it must not reach.
+export async function loadCredentials(email: string): Promise<StoredCredential> {
+  ensureAccountAllowed(email);
+  const raw = await readFile(join(CREDENTIALS_DIR, credentialsFileName(email)), "utf-8");
+  return JSON.parse(raw) as StoredCredential;
+}
+
+/**
+ * Persist a refresh token to the credential store and register the account
+ * in accounts.json so listAccounts() returns it.
+ */
+export async function saveCredentials(params: {
+  email: string;
+  clientId: string;
+  clientSecret: string;
+  refreshToken: string;
+  scopes: string[];
+}): Promise<{ credentialsFile: string; accountsFile: string }> {
+  const { email, clientId, clientSecret, refreshToken, scopes } = params;
+  ensureAccountAllowed(email);
+
+  const credsFile = join(CREDENTIALS_DIR, credentialsFileName(email));
+
+  const credentials: StoredCredential = {
+    type: "authorized_user",
+    client_id: clientId,
+    client_secret: clientSecret,
+    refresh_token: refreshToken,
+    scopes,
+  };
+
+  await mkdir(CREDENTIALS_DIR, { recursive: true, mode: 0o700 });
+  await writeFile(credsFile, JSON.stringify(credentials, null, 2), { mode: 0o600 });
+
+  // Make sure the account is registered so listAccounts() finds it.
+  let accountsData: { accounts: AccountEntry[] } = { accounts: [] };
+  try {
+    accountsData = JSON.parse(await readFile(ACCOUNTS_FILE, "utf-8"));
+  } catch {
+    // file missing: that's fine, we'll create it
+  }
+  if (!accountsData.accounts.some((a) => a.email === email)) {
+    accountsData.accounts.push({
+      email,
+      category: "personal",
+      description: `Added at ${new Date().toISOString()}`,
+    });
+    await mkdir(dirname(ACCOUNTS_FILE), { recursive: true, mode: 0o700 });
+    await writeFile(ACCOUNTS_FILE, JSON.stringify(accountsData, null, 2), { mode: 0o600 });
+  }
+
+  // Bust the in-process token cache so the next API call refreshes against
+  // the new refresh_token immediately.
+  tokenCaches.delete(email);
+
+  return { credentialsFile: credsFile, accountsFile: ACCOUNTS_FILE };
+}
+
+export async function getAccessToken(email: string): Promise<string> {
+  ensureAccountAllowed(email);
+
+  // Check cache first
+  const cached = tokenCaches.get(email);
+  if (cached && Date.now() < cached.expiresAt - 60_000) {
+    return cached.accessToken;
+  }
+
+  // Need to refresh
+  const creds = await loadCredentials(email);
+
+  const resp = await fetch(TOKEN_REFRESH_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "refresh_token",
+      client_id: creds.client_id,
+      client_secret: creds.client_secret,
+      refresh_token: creds.refresh_token,
+    }),
+  });
+
+  if (!resp.ok) {
+    const body = await resp.text();
+    throw new Error(`Token refresh failed for ${email}: ${resp.status} ${body}`);
+  }
+
+  const data = (await resp.json()) as {
+    access_token: string;
+    expires_in: number;
+    token_type: string;
+  };
+
+  const cache: TokenCache = {
+    accessToken: data.access_token,
+    expiresAt: Date.now() + data.expires_in * 1000,
+  };
+  tokenCaches.set(email, cache);
+
+  return cache.accessToken;
+}
+
+/**
+ * Classify an error thrown by getAccessToken or the fetch helpers as either
+ * an auth-class failure (refresh token rejected, 401, 403, missing
+ * credentials file) or something else. Tools use it to surface a structured
+ * "needs reauth" signal so the agent can react instead of silently returning
+ * empty data.
+ */
+export function isAuthError(err: unknown): boolean {
+  const s = String(err);
+  return (
+    /invalid_grant/i.test(s) ||
+    /\b401\b/.test(s) ||
+    /\b403\b/.test(s) ||
+    /Token refresh failed/i.test(s) ||
+    /ENOENT/i.test(s) || // credentials file missing
+    /no such file or directory/i.test(s)
+  );
+}
+
+// ─── Helpers for API calls ──────────────────────────────────────────────────
+// One function per verb and service. The differences that matter
+// are in the error handling: DELETE treats "already gone" (Gmail 404,
+// Calendar 410) as success, because the effect the caller wanted holds.
+
+const GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me/";
+const CALENDAR = "https://www.googleapis.com/calendar/v3/";
+
+async function call(
+  email: string,
+  label: string,
+  url: string,
+  init: { method?: string; body?: unknown } = {},
+  okStatuses: number[] = [],
+): Promise<Response> {
+  const token = await getAccessToken(email);
+  const resp = await fetch(url, {
+    method: init.method ?? "GET",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(init.body === undefined ? {} : { "Content-Type": "application/json" }),
+    },
+    ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+  });
+  if (!resp.ok && !okStatuses.includes(resp.status)) {
+    const text = await resp.text();
+    throw new Error(`${label}: ${resp.status} ${text}`);
+  }
+  return resp;
+}
+
+function withParams(base: string, params?: Record<string, string>): string {
+  const url = new URL(base);
+  for (const [k, v] of Object.entries(params ?? {})) url.searchParams.set(k, v);
+  return url.toString();
+}
+
+export async function gmailFetch(email: string, path: string, params?: Record<string, string>): Promise<unknown> {
+  return (await call(email, `Gmail API error (${path})`, withParams(GMAIL + path, params))).json();
+}
+
+export async function gmailPost(email: string, path: string, body: unknown): Promise<unknown> {
+  return (await call(email, `Gmail API POST error (${path})`, GMAIL + path, { method: "POST", body })).json();
+}
+
+// Drafts use PUT for replacement and DELETE for removal.
+export async function gmailPut(email: string, path: string, body: unknown): Promise<unknown> {
+  return (await call(email, `Gmail API PUT error (${path})`, GMAIL + path, { method: "PUT", body })).json();
+}
+
+export async function gmailDelete(email: string, path: string): Promise<void> {
+  await call(email, `Gmail API DELETE error (${path})`, GMAIL + path, { method: "DELETE" }, [204, 404]);
+}
+
+export async function calendarFetch(email: string, path: string, params?: Record<string, string>): Promise<unknown> {
+  return (await call(email, `Calendar API error (${path})`, withParams(CALENDAR + path, params))).json();
+}
+
+export async function calendarPost(email: string, path: string, body: unknown): Promise<unknown> {
+  return (await call(email, `Calendar API POST error (${path})`, CALENDAR + path, { method: "POST", body })).json();
+}
+
+export async function calendarPatch(email: string, path: string, body: unknown): Promise<unknown> {
+  return (await call(email, `Calendar API PATCH error (${path})`, CALENDAR + path, { method: "PATCH", body })).json();
+}
+
+export async function calendarDelete(email: string, path: string): Promise<void> {
+  await call(email, `Calendar API DELETE error (${path})`, CALENDAR + path, { method: "DELETE" }, [204, 410]);
+}

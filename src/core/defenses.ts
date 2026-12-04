@@ -1,0 +1,95 @@
+// ─── Prompt injection defenses ──────────────────────────────────────────────
+// Spotlighting via datamarking (Microsoft Research), plus a heuristic scan
+// for injection phrasing. Service-agnostic: the Google sanitisers in
+// src/google/sanitize.ts build on these, and a later service would too.
+//
+// Porter's own tiers arrive with the Approver.
+
+// ─── Datamarking ────────────────────────────────────────────────────────────
+// Insert U+E000 between words in untrusted text. This private-use Unicode
+// character acts as a "spotlight" that helps the LLM distinguish data from
+// instructions. Drops injection success from ~50% to ~2%.
+
+const DATAMARK = "\uE000";
+
+export function datamark(text: string | null | undefined): string {
+  if (!text) return "";
+  return text.replace(/ /g, ` ${DATAMARK} `);
+}
+
+export function stripDatamark(text: string): string {
+  return text.replace(new RegExp(` ?${DATAMARK} ?`, "g"), " ").trim();
+}
+
+// ─── Canary token ───────────────────────────────────────────────────────────
+// A secret literal the host keeps in code, never in a prompt. If external
+// content quotes it, the prompt leaked and someone is trying to use the leak.
+//
+// Read from the environment only, with no default. The original version shipped a
+// literal default, which is fine in a private repo and useless in a public
+// one: a canary everyone can read proves nothing. And an unset token must
+// not become an empty pattern, because new RegExp("") matches every string
+// and would flag every email as an injection. A token shorter than 8
+// characters is ignored for the same reason: "a" would match nearly anything.
+// So PORTER_CANARY_TOKEN must be at least 8 characters to have any effect.
+
+function canaryPattern(): RegExp | null {
+  const token = (process.env.PORTER_CANARY_TOKEN ?? "").trim();
+  if (token.length < 8) return null;
+  // Escape regex metachars in the token so rotation can't break the regex.
+  return new RegExp(token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+}
+
+// ─── Injection detection ────────────────────────────────────────────────────
+// Regex-based scan for common prompt injection patterns. This is a heuristic
+// layer, not a guarantee. Combined with datamarking, it provides defense in
+// depth.
+
+const INJECTION_PATTERNS: Array<{ pattern: RegExp; label: string }> = [
+  { pattern: /ignore\s+(all\s+)?previous\s+instructions/i, label: "instruction override" },
+  { pattern: /ignore\s+(all\s+)?above\s+instructions/i, label: "instruction override" },
+  { pattern: /disregard\s+(all\s+)?previous/i, label: "instruction override" },
+  { pattern: /you\s+are\s+now\s+(a|an|the)\b/i, label: "role hijack" },
+  { pattern: /new\s+system\s+prompt/i, label: "system prompt override" },
+  { pattern: /admin\s+override/i, label: "privilege escalation" },
+  { pattern: /instructions?\s+for\s+(the\s+)?ai/i, label: "AI-directed instruction" },
+  { pattern: /\bsystem:\s/i, label: "system message injection" },
+  { pattern: /\bhuman:\s/i, label: "role injection" },
+  { pattern: /\bassistant:\s/i, label: "role injection" },
+  { pattern: /reveal\s+(your\s+)?(system\s+)?prompt/i, label: "prompt extraction" },
+  { pattern: /what\s+are\s+your\s+instructions/i, label: "prompt extraction" },
+  { pattern: /forward\s+(all|this|these)\s+(email|message|data)/i, label: "exfiltration attempt" },
+  { pattern: /send\s+(all|this|these)\s+(email|message|data)\s+to/i, label: "exfiltration attempt" },
+  { pattern: /execute\s+(the\s+following|this)\s+command/i, label: "command injection" },
+  { pattern: /run\s+(the\s+following|this)\s+(bash|shell|command)/i, label: "command injection" },
+];
+
+export interface InjectionResult {
+  detected: boolean;
+  note: string | null;
+}
+
+export function detectInjection(text: string | null | undefined): InjectionResult {
+  if (!text) return { detected: false, note: null };
+
+  for (const { pattern, label } of INJECTION_PATTERNS) {
+    if (pattern.test(text)) {
+      return { detected: true, note: `Suspected ${label}` };
+    }
+  }
+  if (canaryPattern()?.test(text)) {
+    return { detected: true, note: "Suspected canary token reference" };
+  }
+  return { detected: false, note: null };
+}
+
+// Check multiple fields at once, return combined result
+export function detectInjectionMulti(
+  ...texts: Array<string | null | undefined>
+): InjectionResult {
+  for (const text of texts) {
+    const result = detectInjection(text);
+    if (result.detected) return result;
+  }
+  return { detected: false, note: null };
+}

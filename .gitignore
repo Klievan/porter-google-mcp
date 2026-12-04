@@ -1,0 +1,16 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.DS_Store
+
+# OAuth client secrets and refresh tokens. This repo is public; these never
+# belong in it, not even briefly on a branch.
+.env
+.env.*
+credentials*.json
+client_secret*.json
+token*.json
+
+# Private notes and the pre-scrub history. Never pushed.
+private/
+CLAUDE.local.md

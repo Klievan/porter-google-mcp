@@ -1,0 +1,28 @@
+{
+  // Type checking for everything, tests included. Bun runs the tests straight
+  // from .ts and strips types without checking them, so `bun run typecheck`
+  // is the only thing that verifies they hold together.
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "moduleDetection": "force",
+    "types": ["bun"],
+
+    // Imports keep their ".ts" extension, so the source runs as is under bun. tsconfig.build.json rewrites them to ".js" on emit.
+    "allowImportingTsExtensions": true,
+    "rewriteRelativeImportExtensions": true,
+    "verbatimModuleSyntax": true,
+
+    "strict": true,
+    "noFallthroughCasesInSwitch": true,
+    "noImplicitOverride": true,
+    // Third-party .d.ts files are not ours to fix, and checking them turns a
+    // dependency bump into an unrelated red build.
+    "skipLibCheck": true,
+
+    "noEmit": true
+  },
+  "include": ["src"]
+}
