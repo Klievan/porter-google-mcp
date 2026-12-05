@@ -256,6 +256,31 @@ imports them from Porter, so there is one copy, not two.
    and ChatGPT: which channel each client gets, that the card renders, and
    that the model can neither see the one-time code nor call the confirm tool
    itself. Record the results in this file before writing the real thing.
+
+   **Spike results so far** (`spike/`, 2026-12-05):
+
+   | Client | Declares | Model sees code | Model can call confirm |
+   |---|---|---|---|
+   | Claude Code 2.1, headless | elicitation (form, url) | n/a | no: hidden, and "No such tool available" by name |
+   | Claude Code, interactive | to test | | |
+   | Claude Desktop | to test | | |
+   | claude.ai | to test | | |
+   | ChatGPT | to test | | |
+
+   - Headless and `--dangerously-skip-permissions` both answer elicitation
+     with `cancel`. `ask` therefore denies in those modes rather than
+     failing open, but it also means a headless run can never send, only
+     draft. That is acceptable; `webhook` is the route for unattended use.
+   - A tool registered in the server's `oninitialized` hook reaches the
+     client through `tools/list_changed`, so "no channel, no send tool"
+     works. If a client sends `notifications/initialized` before the
+     `initialize` reply has been processed, the hook sees no capabilities
+     and picks "no channel". That is the safe direction. The real Approver
+     still checks capabilities again at call time.
+   - Against the SDK client over HTTP, the code stays in `_meta` only. A
+     confirm with a wrong code, from another session, or a second time is
+     refused. A wrong code does not burn the approval in the spike; the
+     real one should, so guessing gets one try.
 4. Multi-client accounts: External client, account records naming their
    client, reauth per account.
 5. CLI onboarding, so adding a workspace is easy for anyone:

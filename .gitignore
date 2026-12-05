@@ -14,3 +14,4 @@ token*.json
 # Private notes and the pre-scrub history. Never pushed.
 private/
 CLAUDE.local.md
+spike/results.jsonl
