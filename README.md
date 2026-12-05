@@ -19,9 +19,10 @@ Porter is an MCP server for Gmail, Google Calendar, Drive and Docs, built for
 people with more than one Google account and agents that should not send mail
 on their own say-so.
 
-> Status: early. Read-only mail and calendar tools work over stdio, and
-> `add` connects accounts; nothing can draft or send yet, because that
-> waits for the approval step. The decisions are in
+> Status: early. Mail and calendar reads work over stdio, and `add`
+> connects accounts. With writes turned on, Porter can draft, label,
+> archive and mark mail, each through the approval gate; nothing can send
+> yet. The decisions are in
 > [docs/plan.md](docs/plan.md); the Google layer comes out of a personal
 > assistant where it has run in daily use through 2026.
 
@@ -61,7 +62,12 @@ node dist/bin.js add                 # once per account; --read-only for a token
 ```
 
 `add` ends by printing the lines to paste into Claude Code or Claude
-Desktop. Tokens are stored as files only you can read (0600) under
+Desktop. Porter starts read-only. To let it draft, label, archive and mark
+mail, set `PORTER_WRITES=on` in that config's environment. `PORTER_APPROVER`
+then picks who approves: `ask` (the default), `drafts-only`, `deny`, or
+`allow`, which approves everything and is meant for a host that gates
+elsewhere. An app that embeds Porter passes its own approver to
+`buildServer({ approver })` instead. Tokens are stored as files only you can read (0600) under
 `~/.local/share/porter-google-mcp/`; encryption at rest comes later.
 
 ## Development

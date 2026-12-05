@@ -1,9 +1,8 @@
 // ─── The MCP server ─────────────────────────────────────────────────────────
-// Reads only, for now. Every tool here is green: it reads a mailbox or a
-// calendar and changes nothing. Drafting, labels and sending come with the
-// Approver (step 3 in docs/plan.md), because yellow and red calls go through
-// it and there is nothing yet to go through. Closed by default starts here:
-// a tool that does not exist cannot be misused.
+// Green tools read a mailbox or a calendar and change nothing. Write tools
+// exist only when an Approver is passed in, and every call to one goes
+// through it (src/core/approver.ts). Without one, the server is read-only:
+// closed by default, because a tool that does not exist cannot be misused.
 //
 // buildServer() is called once per session. One SDK server instance cannot
 // serve two clients at once: with SDK 1.32 the second connect() throws
@@ -12,8 +11,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import * as auth from "./google/auth.ts";
+import { approve, type Approver, type WriteTier } from "./core/approver.ts";
 import { datamark } from "./core/defenses.ts";
-import type { GmailLabel } from "./google/gmail.ts";
+import { buildRfc2822, findUserLabel, refuseSystemName, replyHeaders, type GmailLabel } from "./google/gmail.ts";
 import {
   sanitizeCalendarEvent, sanitizeEmail,
   type CalendarEventRaw, type GmailMessageFull, type SanitizedEmail,
@@ -26,6 +26,7 @@ const ok = (data: unknown): Result => ({ content: [{ type: "text", text: JSON.st
 const fail = (message: string): Result => ({ content: [{ type: "text", text: JSON.stringify({ error: message }) }], isError: true });
 
 const READ = { readOnlyHint: true, destructiveHint: false, openWorldHint: true } as const;
+const YELLOW = { readOnlyHint: false, destructiveHint: false, openWorldHint: true } as const;
 
 /**
  * Which mailbox to act on. With one account connected it is that one; with
@@ -96,7 +97,12 @@ async function presenter(email: string) {
   return (m: SanitizedEmail) => ({ ...m, labels: m.labels.map((id) => names.get(id) ?? id) });
 }
 
-export function buildServer(): McpServer {
+export interface ServerOptions {
+  /** Without one there are no write tools. See src/core/approver.ts. */
+  approver?: Approver;
+}
+
+export function buildServer(opts: ServerOptions = {}): McpServer {
   const server = new McpServer({ name: "porter-google-mcp", version: VERSION });
 
   server.registerTool("list_accounts", {
@@ -226,5 +232,156 @@ export function buildServer(): McpServer {
     return { account: email, busy: res.calendars ?? {} };
   }));
 
+  if (opts.approver) {
+    const approver = opts.approver;
+    // Registered once the client has said what it can do, which is what an
+    // Approver's offers() may depend on (red needs a client that can ask).
+    server.server.oninitialized = () => {
+      const caps = server.server.getClientCapabilities() ?? {};
+      const client = { canElicit: Boolean(caps.elicitation) };
+      const offered = (tier: WriteTier) => {
+        try {
+          return approver.offers?.(tier, client) ?? true;
+        } catch {
+          return false; // an offers() that throws offers nothing
+        }
+      };
+      if (offered("yellow")) registerYellow(server, approver);
+    };
+  }
+
   return server;
+}
+
+// ─── Writes ─────────────────────────────────────────────────────────────────
+
+const G = "https://www.googleapis.com/auth/";
+
+/**
+ * A read-only account is refused before Google is called. Google would
+ * refuse too, but with a 403 that reads like revoked access, and the model
+ * would tell the human to reconnect. Credentials without a scope list
+ * (written by hand, or by older code) go through, and the token decides.
+ */
+async function ensureWritable(email: string, scope: string): Promise<void> {
+  const scopes = (await auth.loadCredentials(email)).scopes ?? [];
+  if (scopes.length && !scopes.includes(`${G}${scope}`)) {
+    throw new Error(`${email} was connected read-only, so it cannot change anything. Connect it again without --read-only to allow this.`);
+  }
+}
+
+/** Bare addresses only: what the approval shows must be what Gmail sends to. */
+const ADDRESSES = z.string().min(3).max(2000)
+  .refine((v) => v.split(",").every((a) => /^[^\s<>"',;@]+@[^\s<>"',;@]+\.[^\s<>"',;@]+$/.test(a.trim())),
+    "comma-separated bare addresses, like a@example.com, without display names or the \uE000 marks from quoted text");
+
+function registerYellow(server: McpServer, approver: Approver) {
+  /**
+   * Check the account, ask the Approver, then act. The order matters: the
+   * Approver is never asked about something that would fail anyway, and
+   * nothing reaches Google without its "allow".
+   */
+  async function gated(tool: string, email: string, description: string, act: () => Promise<unknown>) {
+    await ensureWritable(email, "gmail.modify");
+    if (!(await approve(approver, { tool, tier: "yellow", account: email, description }))) {
+      throw new Error(`not approved by the ${approver.name} approver; nothing was changed`);
+    }
+    return act();
+  }
+
+  const modify = (tool: string, verb: string, change: { addLabelIds?: string[]; removeLabelIds?: string[] }) =>
+    server.registerTool(tool, {
+      description: `${verb} one message.`,
+      inputSchema: { message_id: ID, account: ACCOUNT },
+      annotations: YELLOW,
+    }, (a) => run(tool, async () => {
+      const email = await account(a.account);
+      await gated(tool, email, `${verb} message ${a.message_id} in ${email}.`, () =>
+        auth.gmailPost(email, `messages/${a.message_id}/modify`, change));
+      return { ok: true, message_id: a.message_id };
+    }));
+
+  // The only system labels a tool touches, each under its own name. See
+  // refuseSystemName in src/google/gmail.ts for why there is no generic one.
+  modify("mark_read", "Mark as read", { removeLabelIds: ["UNREAD"] });
+  modify("mark_unread", "Mark as unread", { addLabelIds: ["UNREAD"] });
+  modify("archive_email", "Archive (remove from the inbox, keep everything else)", { removeLabelIds: ["INBOX"] });
+
+  const LABEL = z.string().min(1).max(225).describe("A label name, as list_labels shows it.");
+
+  for (const [tool, verb, key] of [["add_label", "Add", "addLabelIds"], ["remove_label", "Remove", "removeLabelIds"]] as const) {
+    server.registerTool(tool, {
+      description: `${verb} one of the account's own labels ${verb === "Add" ? "to" : "from"} a message. By name; system labels are refused.`,
+      inputSchema: { message_id: ID, label: LABEL, account: ACCOUNT },
+      annotations: YELLOW,
+    }, (a) => run(tool, async () => {
+      const refused = refuseSystemName(a.label);
+      if (refused) throw new Error(refused);
+      const email = await account(a.account);
+      const label = findUserLabel(await fetchLabels(email), a.label);
+      if (!label) throw new Error(`no label named "${a.label}"; see list_labels, or create_label`);
+      await gated(tool, email, `${verb} label "${label.name}" ${verb === "Add" ? "to" : "from"} message ${a.message_id} in ${email}.`, () =>
+        auth.gmailPost(email, `messages/${a.message_id}/modify`, { [key]: [label.id] }));
+      return { ok: true, message_id: a.message_id, label: label.name };
+    }));
+  }
+
+  server.registerTool("create_label", {
+    description: "Create a label. Use / for nesting, e.g. Projects/Alpha.",
+    inputSchema: { name: LABEL, account: ACCOUNT },
+    annotations: YELLOW,
+  }, (a) => run("create_label", async () => {
+    const refused = refuseSystemName(a.name);
+    if (refused) throw new Error(refused);
+    const email = await account(a.account);
+    const existing = findUserLabel(await fetchLabels(email), a.name);
+    if (existing) return { ok: true, label: existing.name, existed: true };
+    await gated("create_label", email, `Create label "${a.name}" in ${email}.`, () =>
+      auth.gmailPost(email, "labels", { name: a.name, labelListVisibility: "labelShow", messageListVisibility: "show" }));
+    return { ok: true, label: a.name };
+  }));
+
+  server.registerTool("draft_email", {
+    description: "Write a draft in the account's Drafts; nothing is sent. To answer a message, pass its id as reply_to and Porter threads the reply itself. Plain text only.",
+    inputSchema: {
+      to: ADDRESSES,
+      subject: z.string().max(998).optional().describe("Optional for a reply: defaults to Re: and the original subject."),
+      body: z.string().max(100_000),
+      reply_to: ID.optional().describe("Gmail message id this answers."),
+      account: ACCOUNT,
+    },
+    annotations: YELLOW,
+  }, (a) => run("draft_email", async () => {
+    const email = await account(a.account);
+    // Threading is read off the message itself, never taken from the model:
+    // see replyHeaders in src/google/gmail.ts for the drafts that taught this.
+    let thread: ReturnType<typeof replyHeaders> | undefined;
+    if (a.reply_to) {
+      const parent = (await auth.gmailFetch(email, `messages/${a.reply_to}`, {
+        format: "metadata", metadataHeaders: ["Message-ID", "References", "Subject"],
+      })) as GmailMessageFull;
+      const h = (n: string) => parent.payload?.headers?.find((x) => x.name.toLowerCase() === n)?.value ?? null;
+      thread = replyHeaders({
+        threadId: parent.threadId ?? null,
+        messageIdHeader: h("message-id"),
+        references: h("references"),
+        subject: h("subject"),
+      });
+    }
+    const subject = a.subject ?? thread?.subject ?? "";
+    const raw = buildRfc2822({
+      from: email, to: a.to, subject, body: a.body,
+      ...(thread?.inReplyTo ? { inReplyTo: thread.inReplyTo } : {}),
+      ...(thread?.references ? { references: thread.references } : {}),
+    });
+    const description = [
+      `Create a draft in ${email} (not sent).`,
+      `To: ${a.to}`, `Subject: ${subject}`,
+      ...(a.reply_to ? [`In reply to message ${a.reply_to}`] : []),
+      "", a.body,
+    ].join("\n");
+    const res = (await gated("draft_email", email, description, () =>
+      auth.gmailPost(email, "drafts", { message: { raw, ...(thread?.threadId ? { threadId: thread.threadId } : {}) } }))) as { id?: string };
+    return { ok: true, draft_id: res.id ?? null, thread_id: thread?.threadId ?? null };
+  }));
 }

@@ -261,13 +261,18 @@ async function call(
   return resp;
 }
 
-function withParams(base: string, params?: Record<string, string>): string {
+// An array repeats the key, which is how Gmail takes several metadataHeaders.
+type Params = Record<string, string | string[]>;
+
+function withParams(base: string, params?: Params): string {
   const url = new URL(base);
-  for (const [k, v] of Object.entries(params ?? {})) url.searchParams.set(k, v);
+  for (const [k, v] of Object.entries(params ?? {})) {
+    for (const one of [v].flat()) url.searchParams.append(k, one);
+  }
   return url.toString();
 }
 
-export async function gmailFetch(email: string, path: string, params?: Record<string, string>): Promise<unknown> {
+export async function gmailFetch(email: string, path: string, params?: Params): Promise<unknown> {
   return (await call(email, `Gmail API error (${path})`, withParams(GMAIL + path, params))).json();
 }
 
@@ -284,7 +289,7 @@ export async function gmailDelete(email: string, path: string): Promise<void> {
   await call(email, `Gmail API DELETE error (${path})`, GMAIL + path, { method: "DELETE" }, [204, 404]);
 }
 
-export async function calendarFetch(email: string, path: string, params?: Record<string, string>): Promise<unknown> {
+export async function calendarFetch(email: string, path: string, params?: Params): Promise<unknown> {
   return (await call(email, `Calendar API error (${path})`, withParams(CALENDAR + path, params))).json();
 }
 

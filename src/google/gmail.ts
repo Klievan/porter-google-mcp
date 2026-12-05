@@ -3,7 +3,7 @@
 // approval honest. Pure functions, so every bug that produced one of them has
 // a test in gmail.test.ts.
 //
-// The tools that use them come next; these live apart so the tests need no server and no Google.
+// The tools that use them are in src/server.ts; these live apart so the tests need no server and no Google.
 
 import { Buffer } from "node:buffer";
 import { stripDatamark } from "../core/defenses.ts";

@@ -1,0 +1,124 @@
+// ─── The Approver ───────────────────────────────────────────────────────────
+// Every tool that changes something asks an Approver first. docs/plan.md
+// ("Approver") has the design; the short version:
+//
+// - green reads run. yellow (reversible, stays in the mailbox) and red (goes
+//   out the door, or cannot be taken back) call decide() with a complete
+//   description of the effect, and run only on an exact "allow".
+// - The gate cannot fail open. A throw, a timeout, undefined, "yes",
+//   {allow: true}: all deny. The code this came from once sent an email it
+//   had been told to deny, because a hook threw and the throw was read as
+//   "no objection".
+// - Closed by default. Without an Approver there are no write tools at all,
+//   and an Approver can also keep tools from being registered: a model uses
+//   the nearest tool that looks close enough, so a missing tool is safer
+//   than one that always refuses.
+//
+// A host app passes its own Approver to buildServer(); the built-ins below
+// cover the rest. yellow reaches a custom Approver too, so it can escalate
+// (for example, treat yellow as red when the request came from external
+// content).
+
+export type Tier = "green" | "yellow" | "red";
+export type WriteTier = Exclude<Tier, "green">;
+
+export interface Action {
+  /** The tool's name, e.g. "draft_email". */
+  tool: string;
+  tier: WriteTier;
+  /** The mailbox it acts in. */
+  account: string;
+  /** Everything the effect touches, written for a person: no summaries. */
+  description: string;
+}
+
+/** What the session knows about the client, for deciding what to offer. */
+export interface ClientContext {
+  /** The client declared MCP elicitation, so it can ask its human. */
+  canElicit: boolean;
+}
+
+export interface Approver {
+  readonly name: string;
+  /**
+   * Whether tools of this tier are registered at all in a session. Omitted
+   * means yes. Asked once per session, after the client said what it can do.
+   */
+  offers?(tier: WriteTier, client: ClientContext): boolean;
+  /** "allow" runs the action. Anything else, including a throw, denies. */
+  decide(action: Readonly<Action>): unknown;
+}
+
+const TEN_MINUTES = 10 * 60_000;
+
+/**
+ * The only way a write gets permission. True on an exact "allow" within the
+ * time limit, false on everything else. The Approver gets a frozen copy, so
+ * it cannot change what it was asked about after the fact.
+ */
+export async function approve(approver: Approver, action: Action, timeoutMs = TEN_MINUTES): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const decision = await Promise.race([
+      Promise.resolve().then(() => approver.decide(Object.freeze({ ...action }))),
+      new Promise((resolve) => { timer = setTimeout(() => resolve("timeout"), timeoutMs); }),
+    ]);
+    return decision === "allow";
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ─── Built in ───────────────────────────────────────────────────────────────
+
+/** Nothing changes. No write tool is registered. */
+export const denyApprover: Approver = {
+  name: "deny",
+  offers: () => false,
+  decide: () => "deny",
+};
+
+/**
+ * Drafts, labels and the like run; nothing that leaves is even offered. The
+ * human presses Send in Gmail.
+ */
+export const draftsOnlyApprover: Approver = {
+  name: "drafts-only",
+  offers: (tier) => tier === "yellow",
+  decide: (a) => (a.tier === "yellow" ? "allow" : "deny"),
+};
+
+/** Everything runs. Explicit opt-in only, for a host that gates elsewhere. */
+export const allowApprover: Approver = {
+  name: "allow",
+  decide: () => "allow",
+};
+
+/**
+ * The default once writes are on: yellow runs, red asks the human in the
+ * client. Red is offered only where the client can ask. Asking itself
+ * (elicitation, then the approval card) arrives with the red tools; until
+ * then red is neither offered nor allowed.
+ */
+export const askApprover: Approver = {
+  name: "ask",
+  offers: (tier) => tier === "yellow",
+  decide: (a) => (a.tier === "yellow" ? "allow" : "deny"),
+};
+
+/**
+ * The bin's choice, from the environment. Writes stay off unless
+ * PORTER_WRITES=on; PORTER_APPROVER then picks the Approver, ask by default.
+ * An unknown value stops the server rather than fall back to anything.
+ */
+export function approverFromEnv(env: Record<string, string | undefined> = process.env): Approver | undefined {
+  const writes = (env.PORTER_WRITES ?? "").trim().toLowerCase();
+  if (!writes || writes === "off") return undefined;
+  if (writes !== "on") throw new Error(`PORTER_WRITES must be on or off, not "${env.PORTER_WRITES}"`);
+  const name = (env.PORTER_APPROVER ?? "ask").trim().toLowerCase();
+  const found = [askApprover, draftsOnlyApprover, denyApprover, allowApprover].find((a) => a.name === name);
+  if (!found) throw new Error(`PORTER_APPROVER must be ask, drafts-only, deny or allow, not "${env.PORTER_APPROVER}"`);
+  return found;
+}

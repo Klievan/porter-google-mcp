@@ -19,17 +19,35 @@ const env = () => {
 };
 const auth = await import("./google/auth.ts");
 const { buildServer } = await import("./server.ts");
+const { allowApprover, denyApprover, draftsOnlyApprover } = await import("./core/approver.ts");
+type Approver = import("./core/approver.ts").Approver;
 
 const b64url = (s: string) => Buffer.from(s, "utf8").toString("base64").replace(/\+/g, "-").replace(/\//g, "_");
 const realFetch = globalThis.fetch;
 let urls: string[] = [];
+let posts: Array<{ url: string; body: any }> = [];
 
 /** Google, as far as these tests need it. */
 function fakeGoogle() {
   urls = [];
-  globalThis.fetch = (async (input: string | URL | Request) => {
+  posts = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     urls.push(url);
+    if (init?.method === "POST" && !url.startsWith("https://oauth2")) {
+      posts.push({ url, body: JSON.parse(String(init.body)) });
+      return new Response(JSON.stringify({ id: "d1" }), { status: 200 });
+    }
+    if (url.includes("/messages/parent")) {
+      return new Response(JSON.stringify({
+        id: "parent", threadId: "t9",
+        payload: { headers: [
+          { name: "Message-ID", value: "<p@example.com>" },
+          { name: "References", value: "<a@example.com>" },
+          { name: "Subject", value: "Plans" },
+        ] },
+      }), { status: 200 });
+    }
     const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
     if (url.startsWith("https://oauth2.googleapis.com/token")) return json({ access_token: "t", expires_in: 3600 });
     if (url.includes("/labels")) return json({ labels: [{ id: "Label_1", name: "Projects/Alpha", type: "user" }, { id: "INBOX", name: "INBOX", type: "system" }] });
@@ -52,12 +70,14 @@ function fakeGoogle() {
   }) as typeof fetch;
 }
 
-async function connect() {
+async function connect(approver?: Approver) {
   const [a, b] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test", version: "0" });
-  await Promise.all([buildServer().connect(a), client.connect(b)]);
+  await Promise.all([buildServer({ approver }).connect(a), client.connect(b)]);
   return client;
 }
+const names = async (c: Client) => (await c.listTools()).tools.map((t) => t.name).sort();
+const YELLOW_TOOLS = ["add_label", "archive_email", "create_label", "draft_email", "mark_read", "mark_unread", "remove_label"];
 
 const call = async (client: Client, name: string, args: Record<string, unknown> = {}) => {
   const r = (await client.callTool({ name, arguments: args })) as { content: Array<{ text: string }>; isError?: boolean };
@@ -188,5 +208,103 @@ describe("errors", () => {
     } finally {
       writeFileSync(accountsFile, saved);
     }
+  });
+});
+
+describe("writes", () => {
+  test("no approver, or deny: the nine read tools and nothing else", async () => {
+    expect((await names(await connect())).length).toBe(9);
+    expect((await names(await connect(denyApprover))).length).toBe(9);
+  });
+
+  test("drafts-only adds the yellow tools, none that send", async () => {
+    const all = await names(await connect(draftsOnlyApprover));
+    expect(all.filter((n) => YELLOW_TOOLS.includes(n))).toEqual(YELLOW_TOOLS);
+    expect(all.join(" ")).not.toMatch(/send|forward|delete|discard/);
+    const tools = (await (await connect(draftsOnlyApprover)).listTools()).tools;
+    for (const t of tools.filter((t) => YELLOW_TOOLS.includes(t.name))) {
+      expect(t.annotations?.readOnlyHint, t.name).toBe(false);
+      expect(t.annotations?.destructiveHint, t.name).toBe(false);
+    }
+  });
+
+  /** Nothing reaches Google without an exact allow. */
+  test("a denied, throwing or silent approver changes nothing", async () => {
+    for (const decide of [() => "deny", () => { throw new Error("x"); }, () => undefined]) {
+      fakeGoogle();
+      const r = await call(await connect({ name: "custom", decide }), "mark_read", { message_id: "m1", account: "one@example.com" });
+      expect(r.isError).toBe(true);
+      expect(r.text).toContain("not approved");
+      expect(posts).toEqual([]);
+    }
+  });
+
+  test("a custom approver sees yellow with the full description", async () => {
+    fakeGoogle();
+    const seen: any[] = [];
+    const client = await connect({ name: "custom", decide: (a) => { seen.push(a); return "allow"; } });
+    await call(client, "draft_email", { to: "bob@example.com", subject: "Hi", body: "line one\nline two", account: "one@example.com" });
+    expect(seen[0].tier).toBe("yellow");
+    expect(seen[0].description).toContain("To: bob@example.com");
+    expect(seen[0].description).toContain("line one\nline two");
+  });
+
+  /** Google would refuse with a 403 that reads like revoked access. */
+  test("a read-only account is refused before Google is asked", async () => {
+    await auth.saveCredentials({ email: "ro@example.com", clientId: "c", clientSecret: "s", refreshToken: "r",
+      scopes: ["https://www.googleapis.com/auth/gmail.readonly"] });
+    try {
+      fakeGoogle();
+      const r = await call(await connect(allowApprover), "mark_read", { message_id: "m1", account: "ro@example.com" });
+      expect(r.text).toContain("read-only");
+      expect(urls).toEqual([]);
+    } finally {
+      const { readFileSync, writeFileSync } = await import("node:fs");
+      const f = join(dir, "accounts.json");
+      const data = JSON.parse(readFileSync(f, "utf8"));
+      data.accounts = data.accounts.filter((a: any) => a.email !== "ro@example.com");
+      writeFileSync(f, JSON.stringify(data));
+    }
+  });
+
+  test("labels go by name, and system labels are refused", async () => {
+    fakeGoogle();
+    const client = await connect(allowApprover);
+    expect((await call(client, "add_label", { message_id: "m1", label: "TRASH", account: "one@example.com" })).text).toContain("system label");
+    expect(posts).toEqual([]);
+    await call(client, "add_label", { message_id: "m1", label: "projects/alpha", account: "one@example.com" });
+    expect(posts[0]!.body).toEqual({ addLabelIds: ["Label_1"] });
+  });
+
+  test("archive removes INBOX and nothing else", async () => {
+    fakeGoogle();
+    await call(await connect(allowApprover), "archive_email", { message_id: "m1", account: "one@example.com" });
+    expect(posts[0]!.url).toContain("/messages/m1/modify");
+    expect(posts[0]!.body).toEqual({ removeLabelIds: ["INBOX"] });
+  });
+
+  /** The model passes an id; the threading headers come from Gmail. */
+  test("a reply draft is threaded from the message it answers", async () => {
+    fakeGoogle();
+    const r = await call(await connect(allowApprover), "draft_email", { to: "bob@example.com", body: "Sounds good", reply_to: "parent", account: "one@example.com" });
+    expect(r.isError).toBe(false);
+    const { message } = posts[0]!.body;
+    expect(message.threadId).toBe("t9");
+    const mime = Buffer.from(message.raw, "base64url").toString("utf8");
+    expect(mime).toContain("From: one@example.com");
+    expect(mime).toContain("Subject: Re: Plans");
+    expect(mime).toContain("In-Reply-To: <p@example.com>");
+    expect(mime).toContain("References: <a@example.com> <p@example.com>");
+  });
+
+  test("a display name or a datamarked address is refused with what to pass instead", async () => {
+    fakeGoogle();
+    const client = await connect(allowApprover);
+    for (const to of ["Bob <bob@example.com>", "bob@example.com\uE000eve@example.net"]) {
+      const r = await call(client, "draft_email", { to, subject: "s", body: "b", account: "one@example.com" });
+      expect(r.isError).toBe(true);
+      expect(r.text).toContain("bare addresses");
+    }
+    expect(posts).toEqual([]);
   });
 });

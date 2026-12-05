@@ -251,7 +251,16 @@ imports them from Porter, so there is one copy, not two.
      bodies read for no measured gain.
    - 2c: the assistant this came from imports Porter and drops its copies,
      with no behaviour change. Done outside this repo.
-3. Approver interface in core; the `ask`
+3. **Started (2026-12-05):** the Approver interface and gate in
+   `src/core/approver.ts`. `buildServer({ approver })` takes any Approver,
+   and the bin picks one from `PORTER_WRITES` and `PORTER_APPROVER`. The
+   built-ins are `ask`, `drafts-only`, `deny` and `allow`, plus the yellow
+   mail tools `draft_email`, `mark_read`, `mark_unread`, `archive_email`,
+   `add_label`, `remove_label` and `create_label`. A write on an account
+   connected read-only is refused before Google is called. Next: the red
+   tools with `ask` through elicitation; the card after the spike; calendar
+   writes, whose tier depends on the attendees per call.
+   Originally: Approver interface in core; the `ask`
    chain (elicitation, approval card, no channel). Spike first, as a throwaway
    server with one fake send tool, in Claude Code, claude.ai, Claude Desktop
    and ChatGPT: which channel each client gets, that the card renders, and

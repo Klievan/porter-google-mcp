@@ -5,9 +5,10 @@ Google accounts in one server, and an approval step before anything leaves.
 It is extracted from a personal assistant where this code has run in daily
 use; that assistant then consumes Porter as a dependency.
 
-**Status: step 3 spike, and step 5 started.** The Google layer, the
-read-only MCP tools (mail and calendar, over stdio) and `setup`/`add`/`list`
-on the command line are in, with tests. The approval spike in `spike/`
+**Status: steps 3 and 5 started.** The Google layer, the read tools (mail
+and calendar, over stdio), `setup`/`add`/`list` on the command line, the
+Approver, and the yellow mail tools behind it are in, with tests. Nothing
+sends yet. The approval spike in `spike/`
 waits on client runs. Nothing writes or sends yet;
 that comes with the Approver. Read `docs/plan.md` before
 proposing anything: it records what was decided on 2026-12-04 and

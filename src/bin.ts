@@ -7,5 +7,10 @@ if (process.argv.length > 2) {
 }
 const { StdioServerTransport } = await import("@modelcontextprotocol/sdk/server/stdio.js");
 const { buildServer } = await import("./server.ts");
-await buildServer().connect(new StdioServerTransport());
-console.error("porter-google-mcp: ready on stdio (read-only tools)");
+const { approverFromEnv } = await import("./core/approver.ts");
+const approver = approverFromEnv(); // throws on a bad value: never a silent fallback
+if (approver?.name === "allow") {
+  console.error("porter-google-mcp: WARNING: PORTER_APPROVER=allow, every write runs without asking anyone");
+}
+await buildServer({ approver }).connect(new StdioServerTransport());
+console.error(`porter-google-mcp: ready on stdio (${approver ? `writes on, ${approver.name} approver` : "read-only tools"})`);
