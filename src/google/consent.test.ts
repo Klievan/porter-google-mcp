@@ -24,13 +24,19 @@ const client = { clientId: "id.apps.example", clientSecret: "secret" };
 const REDIRECT = "http://127.0.0.1:5555/callback";
 
 let tokenRequest: URLSearchParams | null = null;
+let revoked: string | null = null;
 function fakeGoogle(token: Record<string, unknown>, userinfo: Record<string, unknown> | number) {
   tokenRequest = null;
+  revoked = null;
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     if (url.startsWith("https://oauth2.googleapis.com/token")) {
       tokenRequest = new URLSearchParams(String(init?.body));
       return new Response(JSON.stringify(token), { status: "error" in token ? 400 : 200 });
+    }
+    if (url.startsWith("https://oauth2.googleapis.com/revoke")) {
+      revoked = new URLSearchParams(String(init?.body)).get("token");
+      return new Response("", { status: 200 });
     }
     if (url.startsWith("https://openidconnect.googleapis.com/v1/userinfo")) {
       return typeof userinfo === "number"
@@ -60,6 +66,9 @@ describe("startConsent", () => {
     expect(p.get("state")).toBe(req.state);
     expect(p.get("scope")).toContain("gmail.readonly");
     expect(p.get("scope")).not.toContain("gmail.modify");
+    expect(p.get("redirect_uri")).toBe(REDIRECT);
+    expect(p.get("prompt")).toBe("consent select_account");
+    expect(new URL(startConsent(client, REDIRECT).url).searchParams.get("scope")).toContain("gmail.modify");
   });
 });
 
@@ -70,6 +79,13 @@ describe("codeFromRedirect", () => {
     expect(() => codeFromRedirect(url, "mine")).toThrow(/state/);
     expect(codeFromRedirect(new URL(`${REDIRECT}?code=c&state=mine`), "mine")).toBe("c");
     expect(() => codeFromRedirect(new URL(`${REDIRECT}?error=access_denied&state=mine`), "mine")).toThrow(/not granted/);
+  });
+
+  /** Anything local can call the port; raw text could repaint the terminal. */
+  test("does not echo an error that is not an OAuth error code", () => {
+    const url = new URL(REDIRECT);
+    url.searchParams.set("error", "\u001b[2J Connected ann@example.com");
+    expect(() => codeFromRedirect(url, "x")).toThrow(/^Google returned: an error$/);
   });
 });
 
@@ -96,6 +112,21 @@ describe("finishConsent", () => {
     const req = startConsent(client, REDIRECT);
     fakeGoogle({ access_token: "a", refresh_token: "r", scope: granted().replace(/\S*calendar\S*/, "") }, { email: "ann@example.com" });
     await expect(finishConsent(client, req, "code")).rejects.toThrow(/Missing: calendar/);
+    expect(await listAccounts().catch(() => [])).toEqual([]);
+    expect(revoked).toBe("r"); // a refused grant does not stay live at Google
+  });
+
+  /** A read-only label on a token that can write would be worse than no label. */
+  test("refuses a read-only request that came back with write scopes", async () => {
+    const req = startConsent(client, REDIRECT, { readOnly: true });
+    fakeGoogle({ access_token: "a", refresh_token: "r", scope: `${granted(true)} https://www.googleapis.com/auth/gmail.modify` }, { email: "ann@example.com" });
+    await expect(finishConsent(client, req, "code")).rejects.toThrow(/could write/);
+    expect(await listAccounts().catch(() => [])).toEqual([]);
+  });
+
+  test("refuses an unverified address", async () => {
+    fakeGoogle({ access_token: "a", refresh_token: "r", scope: granted() }, { email: "ann@example.com", email_verified: false });
+    await expect(finishConsent(client, startConsent(client, REDIRECT), "code")).rejects.toThrow(/not a verified/);
     expect(await listAccounts().catch(() => [])).toEqual([]);
   });
 

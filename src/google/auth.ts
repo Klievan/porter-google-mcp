@@ -4,7 +4,7 @@
 //
 // The on-disk format is plain JSON, located by the env vars below.
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -141,6 +141,7 @@ export async function saveCredentials(params: {
 
   await mkdir(credentialsDir(), { recursive: true, mode: 0o700 });
   await writeFile(credsFile, JSON.stringify(credentials, null, 2), { mode: 0o600 });
+  await chmod(credsFile, 0o600); // mode above only applies to a new file; a reconnect must tighten an old one
 
   // Make sure the account is registered so listAccounts() finds it.
   let accountsData: { accounts: AccountEntry[] } = { accounts: [] };
@@ -157,6 +158,7 @@ export async function saveCredentials(params: {
     });
     await mkdir(dirname(accountsFile()), { recursive: true, mode: 0o700 });
     await writeFile(accountsFile(), JSON.stringify(accountsData, null, 2), { mode: 0o600 });
+    await chmod(accountsFile(), 0o600);
   }
 
   // Bust the in-process token cache so the next API call refreshes against

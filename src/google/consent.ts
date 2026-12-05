@@ -19,6 +19,7 @@ import { saveCredentials } from "./auth.ts";
 const AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
 const USERINFO = "https://openidconnect.googleapis.com/v1/userinfo";
+const REVOKE = "https://oauth2.googleapis.com/revoke";
 
 const G = "https://www.googleapis.com/auth/";
 // Only what the tools use. Drive is added with the Drive tools (step 7),
@@ -49,13 +50,15 @@ export function parseClientJson(text: string): OAuthClient {
   try {
     data = JSON.parse(text);
   } catch {
-    throw new Error("The client file is not JSON. Download it again from the Cloud Console (Credentials, your OAuth client, Download JSON).");
+    throw new Error("The client file is not JSON. Use the file downloaded from the dialog shown when the client was created.");
   }
   if (data.web && !data.installed) {
     throw new Error("This is a Web application client. Porter needs a Desktop app client: create one under Credentials, Create credentials, OAuth client ID, Desktop app.");
   }
   const c = data.installed;
-  if (!c?.client_id || !c.client_secret) throw new Error("The client file has no installed.client_id and client_secret.");
+  // Google shows a new client's secret only in the dialog at creation; a
+  // JSON downloaded later from the client page can lack it.
+  if (!c?.client_id || !c.client_secret) throw new Error("The client file has no client secret. Add a secret on the client's page in the Cloud Console, or create a new Desktop client and download the JSON from the dialog that follows.");
   return { clientId: c.client_id, clientSecret: c.client_secret };
 }
 
@@ -80,8 +83,10 @@ export function startConsent(client: OAuthClient, redirectUri: string, opts: { r
     scope: scopes.join(" "),
     // Both are needed to get a refresh token, and prompt=consent makes
     // Google issue a new one for an account that already granted access.
+    // select_account: with several Google sessions in the browser, Google
+    // would otherwise pick the current one, and "add another" would not.
     access_type: "offline",
-    prompt: "consent",
+    prompt: "consent select_account",
     state,
     code_challenge: b64url(createHash("sha256").update(verifier).digest()),
     code_challenge_method: "S256",
@@ -93,7 +98,10 @@ export function startConsent(client: OAuthClient, redirectUri: string, opts: { r
 /** The code from Google's redirect, or why there is none. */
 export function codeFromRedirect(url: URL, expectedState: string): string {
   const error = url.searchParams.get("error");
-  if (error) throw new Error(error === "access_denied" ? "Access was not granted." : `Google returned: ${error}`);
+  // Anything on this machine can call the loopback port, so the error text
+  // is not echoed unless it looks like an OAuth error code: raw, it could
+  // carry terminal escapes that repaint the screen.
+  if (error) throw new Error(error === "access_denied" ? "Access was not granted." : `Google returned: ${/^[a-z_]{1,64}$/.test(error) ? error : "an error"}`);
   if (url.searchParams.get("state") !== expectedState) throw new Error("The redirect does not match this request (state mismatch).");
   const code = url.searchParams.get("code");
   if (!code) throw new Error("The redirect carried no code.");
@@ -123,20 +131,40 @@ export async function finishConsent(client: OAuthClient, req: ConsentRequest, co
   // way reconnecting was meant to fix.
   if (!body.refresh_token || !body.access_token) throw new Error("Google returned no refresh token. Remove Porter's access at myaccount.google.com/permissions and try again.");
 
-  const granted = (body.scope ?? "").split(" ").filter(Boolean);
-  const missing = req.scopes.filter((s) => s !== "openid" && !granted.includes(s));
-  if (missing.length) {
-    throw new Error(`Not every permission was granted. Missing: ${missing.map((s) => s.replace(G, "")).join(", ")}. Run add again and leave those ticked.`);
+  const refreshToken = body.refresh_token;
+  try {
+    const granted = (body.scope ?? "").split(" ").filter(Boolean);
+    const missing = req.scopes.filter((s) => s !== "openid" && !granted.includes(s));
+    if (missing.length) {
+      throw new Error(`Not every permission was granted. Missing: ${missing.map((s) => s.replace(G, "")).join(", ")}. Run add again and leave those ticked.`);
+    }
+    // A read-only account must hold a token that cannot write. If Google
+    // folds in write scopes from an earlier grant, refuse it rather than
+    // store a write token under a read-only label.
+    const extra = req.scopes.includes(SCOPES.readOnly[0]!) ? SCOPES.full.filter((s) => granted.includes(s)) : [];
+    if (extra.length) {
+      throw new Error(`Google also granted ${extra.map((s) => s.replace(G, "")).join(", ")} from an earlier connection, so this token could write. Remove Porter's access at myaccount.google.com/permissions and run add --read-only again.`);
+    }
+
+    const who = await fetch(USERINFO, {
+      headers: { authorization: `Bearer ${body.access_token}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    const info = (await who.json().catch(() => ({}))) as { email?: string; email_verified?: boolean };
+    if (!who.ok || !info.email) throw new Error("Could not find out which account granted access, so nothing was saved.");
+    if (info.email_verified === false) throw new Error(`${info.email} is not a verified address, so nothing was saved.`);
+
+    await saveCredentials({ email: info.email, ...client, refreshToken, scopes: granted });
+    return { email: info.email, scopes: granted };
+  } catch (e) {
+    // A refused grant would otherwise stay live at Google until someone
+    // removes it by hand. Best effort: the refusal is what matters.
+    await fetch(REVOKE, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: refreshToken }),
+      signal: AbortSignal.timeout(10_000),
+    }).catch(() => {});
+    throw e;
   }
-
-  const who = await fetch(USERINFO, {
-    headers: { authorization: `Bearer ${body.access_token}` },
-    signal: AbortSignal.timeout(15_000),
-  });
-  const info = (await who.json().catch(() => ({}))) as { email?: string; email_verified?: boolean };
-  if (!who.ok || !info.email) throw new Error("Could not find out which account granted access, so nothing was saved.");
-  if (info.email_verified === false) throw new Error(`${info.email} is not a verified address, so nothing was saved.`);
-
-  await saveCredentials({ email: info.email, ...client, refreshToken: body.refresh_token, scopes: granted });
-  return { email: info.email, scopes: granted };
 }

@@ -49,4 +49,7 @@ p.stdout.on('data', (d) => {
 });
 send({ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '0' } } });
 "
+# The commands, under Node: dist/bin.js imports cli.js dynamically, and only
+# running it proves the build rewrote that import.
+node ./node_modules/.bin/porter-google-mcp help 2>&1 | grep -q "porter-google-mcp add" || { echo "smoke: help did not run"; exit 1; }
 echo "smoke: installed tarball loads and serves in Node $(node --version) (from $root)"
