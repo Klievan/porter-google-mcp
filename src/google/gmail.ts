@@ -245,26 +245,22 @@ export type Rfc2822 = {
  * approval never showed. Refused here, where every message is built. (The
  * subject is safe: anything outside printable ASCII is encoded.)
  */
-function cleanFields(p: Rfc2822): Rfc2822 {
-  const out = { ...p };
-  for (const k of Object.keys(out) as Array<keyof Rfc2822>) {
-    const v = out[k];
-    if (typeof v === "string" && v.includes("\uE000")) (out as Record<string, string>)[k] = stripDatamark(v);
-  }
-  return out;
-}
-
 export function buildRfc2822(raw: Rfc2822): string {
   // A model that quotes mail it read copies the U+E000 datamark with it. The
-  // mark is for the model, not the recipient, and it is invisible in most
-  // clients, so it would reach the other side as junk nobody approved.
-  const p = cleanFields(raw);
+  // mark is for the model, not the recipient, and most clients render it as
+  // nothing. In subject and body that is junk, so it is stripped. In an
+  // address field stripping would change who receives the mail after the
+  // approval: "ann@example.com\uE000spy@evil.example" reads as one odd
+  // address and goes out as two. So there it is refused, and the tool layer
+  // cleans reply-all lists before the approval sees them.
+  const p = { ...raw, subject: stripDatamark(raw.subject), body: stripDatamark(raw.body) };
   const fields = [
     ["from", p.from], ["to", p.to], ["cc", p.cc ?? ""],
     ["inReplyTo", p.inReplyTo ?? ""], ["references", p.references ?? ""],
   ] as const;
   for (const [field, value] of fields) {
     if (/[\r\n]/.test(value)) throw new Error(`line break in ${field}: refused, it would add a header`);
+    if (value.includes("\uE000")) throw new Error(`datamark in ${field}: refused, clean it before the approval`);
   }
   // Non-ASCII subjects have to be encoded or Gmail mangles them, and a
   // mangled subject no longer matches its thread's.

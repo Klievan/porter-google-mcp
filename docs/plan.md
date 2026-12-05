@@ -177,12 +177,15 @@ attachments come with step 8), never before.
 
 Untrusted text is datamarked (spotlighting, Hines et al. 2024) and scanned
 for injection phrasing before a model sees it. Both are cheap and cut
-casual attacks, but adaptive attacks get past spotlighting and every other
-prompt-level defence published so far, and vendors say the same of their
-own classifiers. So Porter never markets injection detection as
+casual attacks, but adaptive attacks (Nasr et al. 2025, "The Attacker
+Moves Second") get past every prompt-level defence they were tried against,
+spotlighting included. So Porter never markets injection detection as
 protection, and nothing depends on it: the guarantee is that red actions
-need the human's yes on the exact payload. Outgoing mail has the marker
-stripped (`buildRfc2822`), since a model quoting what it read copies it.
+need a yes on the exact payload, from the human by default.
+
+A model quoting what it read copies the marker. `buildRfc2822` strips it
+from subject and body, and refuses it in address fields, where stripping
+would change the recipients after approval.
 
 ### Accounts and tokens
 

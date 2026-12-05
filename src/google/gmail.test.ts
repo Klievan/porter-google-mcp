@@ -139,6 +139,24 @@ describe("buildRfc2822", () => {
     expect(mime).toContain("you wrote: see you");
   });
 
+  /**
+   * Found in review: "ann@example.com\uE000spy@evil.example" reads as one
+   * odd address in an approval and would go out as two once stripped.
+   */
+  test("a datamark in an address field is refused, not stripped", () => {
+    const m = "\uE000";
+    for (const f of ["to", "cc", "from", "inReplyTo", "references"] as const) {
+      expect(() => buildRfc2822({ ...base, subject: "x", [f]: `a@example.com${m}spy@evil.example` }))
+        .toThrow(`datamark in ${f}`);
+    }
+  });
+
+  test("a body keeps its indentation and trailing newlines", () => {
+    const m = "\uE000";
+    const mime = decode(buildRfc2822({ ...base, subject: "x", body: `    indented ${m} code\n\n` }));
+    expect(mime.endsWith("\r\n\r\n    indented code\n\n")).toBe(true);
+  });
+
   /** A line break in an address would start a header the approval never showed. */
   test("a line break in any address field is refused", () => {
     expect(() => buildRfc2822({ ...base, subject: "x", to: "ann@example.com\r\nBcc: spy@example.net" }))
