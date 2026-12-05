@@ -251,8 +251,8 @@ export function buildRfc2822(raw: Rfc2822): string {
   // nothing. In subject and body that is junk, so it is stripped. In an
   // address field stripping would change who receives the mail after the
   // approval: "ann@example.com\uE000spy@evil.example" reads as one odd
-  // address and goes out as two. So there it is refused, and the tool layer
-  // cleans reply-all lists before the approval sees them.
+  // address and goes out as two. So there it is refused. The send tools (step 3)
+  // must clean reply-all lists, subject and body before the approval sees them.
   const p = { ...raw, subject: stripDatamark(raw.subject), body: stripDatamark(raw.body) };
   const fields = [
     ["from", p.from], ["to", p.to], ["cc", p.cc ?? ""],

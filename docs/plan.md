@@ -6,9 +6,9 @@ argument lives; issues and code comments link here instead of restating it.
 ## Why this exists
 
 Porter's Google layer comes from a personal assistant's own Gmail and
-Calendar server, which has three things the public servers lack
-together: per-call account selection, sanitising and datamarking of
-untrusted text, and a tiered approval gate. It lacks Drive, Docs, Office attachments and
+Calendar server, which has three things the public servers lack together:
+per-call account selection, sanitising and datamarking of untrusted text,
+and a tiered approval gate. It lacks Drive, Docs, Office attachments and
 outgoing attachments, and it only serves that one assistant.
 
 The survey (December 2026) found no public server with all four of: several

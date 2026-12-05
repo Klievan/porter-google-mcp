@@ -131,7 +131,7 @@ describe("buildRfc2822", () => {
    * A model replying to mail it read can copy the datamark into what it
    * writes. The recipient must never get it.
    */
-  test("the datamark is stripped from everything that goes out", () => {
+  test("the datamark is stripped from subject and body", () => {
     const m = "\uE000";
     const mime = decode(buildRfc2822({ ...base, subject: `Re: the ${m} plan`, body: `you wrote: see ${m} you` }));
     expect(mime).not.toContain(m);
