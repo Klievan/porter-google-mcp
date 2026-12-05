@@ -282,8 +282,9 @@ imports them from Porter, so there is one copy, not two.
      code does not burn the approval in the spike; the real one should, so
      guessing gets one try. Whether a model can see `_meta` is what the
      client runs answer.
-   - The SDK parses client capabilities with a strict schema, so a
-     non-standard way of declaring UI support would not reach the server.
+   - The SDK parses client capabilities with a strict schema, so a UI
+     declaration outside `extensions` or `experimental` would not reach
+     the server.
      That is why the spike can force the card.
 4. Multi-client accounts: External client, account records naming their
    client, reauth per account.

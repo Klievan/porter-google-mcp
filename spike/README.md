@@ -52,8 +52,9 @@ session; only the HTTP clients answer that.
 These need the server on a public HTTPS URL:
 
 ```bash
-SPIKE_PATH=$(openssl rand -hex 12) bun spike/approval-spike.ts --http 8787   # prints the local URL, path included
-cloudflared tunnel --url http://localhost:8787 # prints https://<random>.trycloudflare.com
+export SPIKE_PATH=$(openssl rand -hex 12)      # once, so a restart keeps the URL
+bun spike/approval-spike.ts --http 8787        # prints the local URL, path included
+cloudflared tunnel --url http://127.0.0.1:8787 # prints https://<random>.trycloudflare.com
 ```
 
 The connector URL is `https://<random>.trycloudflare.com/<path>/mcp`,

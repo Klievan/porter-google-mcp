@@ -94,7 +94,7 @@ function buildServer(session: string, transportSession: () => string | undefined
       ui: ext ?? null,
       ui_html: Boolean(ext?.mimeTypes?.includes(UI_MIME)),
     };
-    const forced = process.env.SPIKE_CHANNEL;
+    const forced = process.env.SPIKE_CHANNEL || undefined; // "" means unset
     const channel = forced ?? (caps.elicitation ? "elicit" : declared.ui_html ? "card" : "none");
     log("initialized", { client: server.server.getClientVersion(), declared, channel, forced: forced ?? null, capabilities_as_parsed_by_sdk: caps, ...ids() });
     if (channel === "none") return; // the real design: no channel, no send tool
@@ -252,6 +252,6 @@ if (httpAt === -1) {
     },
   });
   // stderr only: results.jsonl gets shared, and the path is the only lock.
-  console.error(`ready: http://localhost:${port}/${secret}/mcp`);
+  console.error(`ready: http://127.0.0.1:${port}/${secret}/mcp`);
   log("ready", { transport: "http", port });
 }
