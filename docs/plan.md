@@ -311,7 +311,13 @@ imports them from Porter, so there is one copy, not two.
      declaration outside `extensions` or `experimental` would not reach
      the server.
      That is why the spike can force the card.
-4. Multi-client accounts: External client, account records naming their
+4. **Encryption at rest done (2026-12-05):** tokens are sealed with
+   AES-256-GCM and bound to their account. The key is one random value per
+   install, kept in the OS secret store through `@napi-rs/keyring` (macOS
+   Keychain, Linux Secret Service, Windows Credential Manager). With no
+   store, Porter stops; `PORTER_KEY_FILE` opts in to a key file. Plain files
+   from before are sealed on first read. Still to do:
+   multi-client accounts: External client, account records naming their
    client, reauth per account.
 5. CLI onboarding, so adding a workspace is easy for anyone. **Started
    (2026-12-05):** `setup`, `add [--read-only]` and `list` work against one

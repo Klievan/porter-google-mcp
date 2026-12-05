@@ -116,3 +116,33 @@ describe("API helpers", () => {
     expect(auth.isAuthError(new Error("Gmail API error (x): 500 backend"))).toBe(false);
   });
 });
+
+describe("tokens at rest", () => {
+  test("a saved token is not readable in the file, and loads back", async () => {
+    const { readFileSync } = await import("node:fs");
+    await auth.saveCredentials({ email: "enc@example.com", clientId: "c", clientSecret: "s", refreshToken: "rt-secret-value", scopes: [] });
+    const onDisk = readFileSync(join(dir, "credentials", auth.credentialsFileName("enc@example.com")), "utf8");
+    expect(onDisk).not.toContain("rt-secret-value");
+    expect(onDisk).not.toContain("\"s\"");
+    expect((await auth.loadCredentials("enc@example.com")).refresh_token).toBe("rt-secret-value");
+  });
+
+  /** Older code wrote plain JSON; it stays in the clear only until first use. */
+  test("a plain token file from before is sealed the first time it is read", async () => {
+    const { mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
+    const file = join(dir, "credentials", auth.credentialsFileName("old@example.com"));
+    mkdirSync(join(dir, "credentials"), { recursive: true });
+    writeFileSync(file, JSON.stringify({ type: "authorized_user", client_id: "c", client_secret: "s", refresh_token: "rt-old" }));
+    expect((await auth.loadCredentials("old@example.com")).refresh_token).toBe("rt-old");
+    expect(readFileSync(file, "utf8")).not.toContain("rt-old");
+    expect((await auth.loadCredentials("old@example.com")).refresh_token).toBe("rt-old");
+  });
+
+  test("one account's file renamed to another's does not load", async () => {
+    const { copyFileSync } = await import("node:fs");
+    await auth.saveCredentials({ email: "a1@example.com", clientId: "c", clientSecret: "s", refreshToken: "rt-a1", scopes: [] });
+    const cdir = join(dir, "credentials");
+    copyFileSync(join(cdir, auth.credentialsFileName("a1@example.com")), join(cdir, auth.credentialsFileName("a2@example.com")));
+    await expect(auth.loadCredentials("a2@example.com")).rejects.toThrow(/could not be decrypted/);
+  });
+});

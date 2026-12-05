@@ -4,13 +4,14 @@
 //
 // The on-disk format is plain JSON, located by the env vars below.
 
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { isSealed, seal, tokenKey, unseal } from "../core/secrets.ts";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-// Refresh tokens are stored as plain JSON (0600, in a 0700 dir) for now.
-// Encrypted at rest is step 4 in docs/plan.md, together with account records
-// that name their OAuth client.
+// Refresh tokens are stored encrypted (src/core/secrets.ts), as 0600 files
+// in a 0700 dir. A file written as plain JSON by older code is sealed the
+// first time it is read.
 //
 // Read on every call, not once at import: a module-level constant froze
 // whichever value the first importer saw, so in a test run the second test
@@ -111,8 +112,26 @@ export function credentialsFileName(email: string): string {
 // would let a restricted process plant one for an account it must not reach.
 export async function loadCredentials(email: string): Promise<StoredCredential> {
   ensureAccountAllowed(email);
-  const raw = await readFile(join(credentialsDir(), credentialsFileName(email)), "utf-8");
-  return JSON.parse(raw) as StoredCredential;
+  const file = join(credentialsDir(), credentialsFileName(email));
+  const stored: unknown = JSON.parse(await readFile(file, "utf-8"));
+  if (isSealed(stored)) return JSON.parse(unseal(stored, await tokenKey(), email.toLowerCase())) as StoredCredential;
+  // Plain JSON from before encryption: seal it now, so a token stays in
+  // the clear only until the first time it is used.
+  const plain = stored as StoredCredential;
+  await writeSealed(file, plain, email);
+  return plain;
+}
+
+/**
+ * Written to a temporary file and renamed into place, so a crash halfway
+ * leaves the old file rather than half of a new one.
+ */
+async function writeSealed(file: string, credentials: StoredCredential, email: string): Promise<void> {
+  const sealed = seal(JSON.stringify(credentials), await tokenKey(), email.toLowerCase());
+  const tmp = `${file}.${process.pid}.tmp`;
+  await writeFile(tmp, JSON.stringify(sealed, null, 2), { mode: 0o600 });
+  await chmod(tmp, 0o600);
+  await rename(tmp, file);
 }
 
 /**
@@ -140,8 +159,7 @@ export async function saveCredentials(params: {
   };
 
   await mkdir(credentialsDir(), { recursive: true, mode: 0o700 });
-  await writeFile(credsFile, JSON.stringify(credentials, null, 2), { mode: 0o600 });
-  await chmod(credsFile, 0o600); // mode above only applies to a new file; a reconnect must tighten an old one
+  await writeSealed(credsFile, credentials, email);
 
   // Make sure the account is registered so listAccounts() finds it.
   let accountsData: { accounts: AccountEntry[] } = { accounts: [] };

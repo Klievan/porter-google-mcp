@@ -68,8 +68,15 @@ in that config's environment. `PORTER_APPROVER`
 then picks who approves: `ask` (the default), `drafts-only`, `deny`, or
 `allow`, which approves everything and is meant for a host that gates
 elsewhere. An app that embeds Porter passes its own approver to
-`buildServer({ approver })` instead. Tokens are stored as files only you can read (0600) under
-`~/.local/share/porter-google-mcp/`; encryption at rest comes later.
+`buildServer({ approver })` instead.
+
+Tokens are encrypted on disk (AES-256-GCM) under
+`~/.local/share/porter-google-mcp/`, with the key in your OS keychain: the
+macOS Keychain, the Secret Service on Linux (GNOME Keyring or KWallet), or
+the Windows Credential Manager. On a Linux machine without a Secret Service,
+Porter stops instead of storing tokens in the clear; set `PORTER_KEY_FILE`
+to a path to use a key file instead, which is weaker, since whoever can read
+the tokens can usually read the key too.
 
 ## Development
 
