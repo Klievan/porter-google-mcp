@@ -98,7 +98,11 @@ async function presenter(email: string) {
 }
 
 export interface ServerOptions {
-  /** Without one there are no write tools. See src/core/approver.ts. */
+  /**
+   * Without one there are no write tools. See src/core/approver.ts. The
+   * write tools are registered from server.server.oninitialized, so a host
+   * that sets that handler itself must call the one it replaces.
+   */
   approver?: Approver;
 }
 
