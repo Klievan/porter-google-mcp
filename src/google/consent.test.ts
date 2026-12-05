@@ -113,7 +113,20 @@ describe("finishConsent", () => {
     fakeGoogle({ access_token: "a", refresh_token: "r", scope: granted().replace(/\S*calendar\S*/, "") }, { email: "ann@example.com" });
     await expect(finishConsent(client, req, "code")).rejects.toThrow(/Missing: calendar/);
     expect(await listAccounts().catch(() => [])).toEqual([]);
-    expect(revoked).toBe("r"); // a refused grant does not stay live at Google
+    expect(revoked).toBeNull();
+  });
+
+  /**
+   * Found in review: revoking a refused grant ends the whole grant for the
+   * account and client, so a refused reconnect would kill the working one.
+   */
+  test("a refused reconnect leaves the working connection alone", async () => {
+    fakeGoogle({ access_token: "a", refresh_token: "old", scope: granted() }, { email: "ann@example.com" });
+    await finishConsent(client, startConsent(client, REDIRECT), "code");
+    fakeGoogle({ access_token: "a", refresh_token: "new", scope: granted().replace(/\S*calendar\S*/, "") }, { email: "ann@example.com" });
+    await expect(finishConsent(client, startConsent(client, REDIRECT), "code")).rejects.toThrow(/Missing/);
+    expect(revoked).toBeNull();
+    expect((await loadCredentials("ann@example.com")).refresh_token).toBe("old");
   });
 
   /** A read-only label on a token that can write would be worse than no label. */

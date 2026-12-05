@@ -92,11 +92,6 @@ function openBrowser(url: string): void {
 const PAGE = (msg: string) =>
   `<!doctype html><meta charset="utf-8"><title>Porter</title><body style="font:16px system-ui;margin:3em">${msg}</body>`;
 
-/**
- * Waits for Google's redirect on 127.0.0.1. Requests for any other path get
- * a 404 and do not end the wait; the first /callback does, whatever it says,
- * because a state mismatch there is either a stale tab or someone probing.
- */
 export function parseAddArgs(argv: string[]): { readOnly: boolean; noBrowser: boolean; loginHint?: string; clientFile?: string } {
   // Strict on purpose: a typo like --readonly must not quietly hand out a
   // token that can write.
@@ -115,6 +110,11 @@ export function parseAddArgs(argv: string[]): { readOnly: boolean; noBrowser: bo
   return out;
 }
 
+/**
+ * Waits for Google's redirect on 127.0.0.1. Requests for any other path get
+ * a 404 and do not end the wait; the first /callback does, whatever it says,
+ * because a state mismatch there is either a stale tab or someone probing.
+ */
 async function add(argv: string[]): Promise<void> {
   const opts = parseAddArgs(argv);
   const readOnly = opts.readOnly;

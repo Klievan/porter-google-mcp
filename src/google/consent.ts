@@ -19,7 +19,6 @@ import { saveCredentials } from "./auth.ts";
 const AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
 const USERINFO = "https://openidconnect.googleapis.com/v1/userinfo";
-const REVOKE = "https://oauth2.googleapis.com/revoke";
 
 const G = "https://www.googleapis.com/auth/";
 // Only what the tools use. Drive is added with the Drive tools (step 7),
@@ -132,39 +131,31 @@ export async function finishConsent(client: OAuthClient, req: ConsentRequest, co
   if (!body.refresh_token || !body.access_token) throw new Error("Google returned no refresh token. Remove Porter's access at myaccount.google.com/permissions and try again.");
 
   const refreshToken = body.refresh_token;
-  try {
-    const granted = (body.scope ?? "").split(" ").filter(Boolean);
-    const missing = req.scopes.filter((s) => s !== "openid" && !granted.includes(s));
-    if (missing.length) {
-      throw new Error(`Not every permission was granted. Missing: ${missing.map((s) => s.replace(G, "")).join(", ")}. Run add again and leave those ticked.`);
-    }
-    // A read-only account must hold a token that cannot write. If Google
-    // folds in write scopes from an earlier grant, refuse it rather than
-    // store a write token under a read-only label.
-    const extra = req.scopes.includes(SCOPES.readOnly[0]!) ? SCOPES.full.filter((s) => granted.includes(s)) : [];
-    if (extra.length) {
-      throw new Error(`Google also granted ${extra.map((s) => s.replace(G, "")).join(", ")} from an earlier connection, so this token could write. Remove Porter's access at myaccount.google.com/permissions and run add --read-only again.`);
-    }
-
-    const who = await fetch(USERINFO, {
-      headers: { authorization: `Bearer ${body.access_token}` },
-      signal: AbortSignal.timeout(15_000),
-    });
-    const info = (await who.json().catch(() => ({}))) as { email?: string; email_verified?: boolean };
-    if (!who.ok || !info.email) throw new Error("Could not find out which account granted access, so nothing was saved.");
-    if (info.email_verified === false) throw new Error(`${info.email} is not a verified address, so nothing was saved.`);
-
-    await saveCredentials({ email: info.email, ...client, refreshToken, scopes: granted });
-    return { email: info.email, scopes: granted };
-  } catch (e) {
-    // A refused grant would otherwise stay live at Google until someone
-    // removes it by hand. Best effort: the refusal is what matters.
-    await fetch(REVOKE, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ token: refreshToken }),
-      signal: AbortSignal.timeout(10_000),
-    }).catch(() => {});
-    throw e;
+  // A refused grant is not revoked: revoking any token ends the whole grant
+  // for this account and client, which would kill a working connection
+  // when a reconnect is refused (found in review). It stays listed at
+  // myaccount.google.com/permissions.
+  const granted = (body.scope ?? "").split(" ").filter(Boolean);
+  const missing = req.scopes.filter((s) => s !== "openid" && !granted.includes(s));
+  if (missing.length) {
+    throw new Error(`Not every permission was granted. Missing: ${missing.map((s) => s.replace(G, "")).join(", ")}. Run add again and leave those ticked.`);
   }
+  // A read-only account must hold a token that cannot write. If Google
+  // folds in write scopes from an earlier grant, refuse it rather than
+  // store a write token under a read-only label.
+  const extra = req.scopes.includes(SCOPES.readOnly[0]!) ? SCOPES.full.filter((s) => granted.includes(s)) : [];
+  if (extra.length) {
+    throw new Error(`Google also granted ${extra.map((s) => s.replace(G, "")).join(", ")} from an earlier connection, so this token could write. To make the account read-only, remove Porter's access at myaccount.google.com/permissions (this also disconnects it from Porter) and run add --read-only again.`);
+  }
+
+  const who = await fetch(USERINFO, {
+    headers: { authorization: `Bearer ${body.access_token}` },
+    signal: AbortSignal.timeout(15_000),
+  });
+  const info = (await who.json().catch(() => ({}))) as { email?: string; email_verified?: boolean };
+  if (!who.ok || !info.email) throw new Error("Could not find out which account granted access, so nothing was saved.");
+  if (info.email_verified === false) throw new Error(`${info.email} is not a verified address, so nothing was saved.`);
+
+  await saveCredentials({ email: info.email, ...client, refreshToken, scopes: granted });
+  return { email: info.email, scopes: granted };
 }
