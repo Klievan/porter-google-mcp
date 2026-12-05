@@ -19,7 +19,8 @@ Porter is an MCP server for Gmail, Google Calendar, Drive and Docs, built for
 people with more than one Google account and agents that should not send mail
 on their own say-so.
 
-> Status: early. The Google plumbing is in; no tools yet. The decisions are in
+> Status: early. Read-only mail and calendar tools work over stdio; nothing
+> can draft or send yet, because that waits for the approval step. The decisions are in
 > [docs/plan.md](docs/plan.md); the Google layer comes out of a personal
 > assistant where it has run in daily use through 2026.
 

@@ -58,9 +58,6 @@ export interface SanitizedEmail {
   body: string | null; // populated only when includeBody is true
   attachments: EmailAttachment[]; // populated only on a full fetch (has payload parts)
   labels: string[];    // raw Gmail label IDs: UNREAD, INBOX, STARRED, custom label IDs
-  message_id_header: string | null; // RFC Message-ID, used for threading when replying
-  in_reply_to: string | null;
-  references: string | null;
   injection_detected: boolean;
   injection_note: string | null;
 }
@@ -181,9 +178,6 @@ export function sanitizeEmail(
   const rawSubject = getHeader(msg, "Subject");
   const rawSnippet = msg.snippet ?? "";
   const rawDate = getHeader(msg, "Date");
-  const rawMessageId = getHeader(msg, "Message-ID");
-  const rawInReplyTo = getHeader(msg, "In-Reply-To");
-  const rawReferences = getHeader(msg, "References");
 
   let rawBody = "";
   if (opts.includeBody) {
@@ -194,6 +188,7 @@ export function sanitizeEmail(
   // since that's where real attacks hide.
   const injection = detectInjectionMulti(
     rawFrom,
+    rawTo,
     rawSubject,
     rawSnippet,
     rawBody,
@@ -206,7 +201,8 @@ export function sanitizeEmail(
     from: datamark(rawFrom),
     to: datamark(rawTo),
     subject: datamark(rawSubject),
-    date: rawDate, // dates are safe, not datamarked
+    // The sender writes the Date header like any other, so it is marked too.
+    date: datamark(rawDate),
     snippet: datamark(rawSnippet.substring(0, 200)),
     body: opts.includeBody ? datamark(rawBody) : null,
     attachments: extractAttachments(msg.payload).map((a) => ({
@@ -214,9 +210,10 @@ export function sanitizeEmail(
       filename: datamark(a.filename), // untrusted, sender-controlled
     })),
     labels: msg.labelIds ?? [],
-    message_id_header: rawMessageId || null,
-    in_reply_to: rawInReplyTo || null,
-    references: rawReferences || null,
+    // No Message-ID, In-Reply-To or References. They are sender-written and
+    // the model has no use for them: a reply names the Gmail id it answers,
+    // and Porter reads the threading headers from Gmail itself (replyHeaders
+    // in gmail.ts), so nothing a sender wrote there passes through the model.
     injection_detected: injection.detected,
     injection_note: injection.note,
   };
@@ -262,13 +259,16 @@ export function sanitizeCalendarEvent(
   const startStr = event.start?.dateTime ?? event.start?.date ?? "";
   const endStr = event.end?.dateTime ?? event.end?.date ?? "";
 
-  // Detect meeting links
-  const meetingLink =
+  // Meeting links are left unmarked so they stay clickable, which is only
+  // safe for something that is a URL and nothing else: an outside organizer
+  // writes conferenceData, and a "link" with spaces in it is a sentence.
+  const candidate =
     event.hangoutLink ??
     event.conferenceData?.entryPoints?.find(
       (e) => e.entryPointType === "video",
     )?.uri ??
     null;
+  const meetingLink = candidate && /^https:\/\/\S+$/.test(candidate) ? candidate : null;
 
   const isVirtual = !!meetingLink || /zoom|meet|teams/i.test(rawLocation ?? "");
 

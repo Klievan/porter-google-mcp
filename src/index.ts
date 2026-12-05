@@ -5,3 +5,4 @@ export * from "./core/defenses.ts";
 export * as auth from "./google/auth.ts";
 export * from "./google/sanitize.ts";
 export * from "./google/gmail.ts";
+export { buildServer } from "./server.ts";

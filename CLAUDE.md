@@ -5,8 +5,9 @@ Google accounts in one server, and an approval step before anything leaves.
 It is extracted from a personal assistant where this code has run in daily
 use; that assistant then consumes Porter as a dependency.
 
-**Status: step 2a.** The pure Google layer (auth, sanitisers, Gmail
-helpers) is in, with tests; no MCP tools yet. Read `docs/plan.md` before
+**Status: step 2b.** The Google layer and the read-only MCP tools (mail
+and calendar, over stdio) are in, with tests. Nothing writes or sends yet;
+that comes with the Approver. Read `docs/plan.md` before
 proposing anything: it records what was decided on 2026-12-04 and
 why, plus the decisions still open. Do not reopen a settled one as if it
 were an oversight; raise it as a question.

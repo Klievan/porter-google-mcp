@@ -9,7 +9,14 @@
     "type": "git",
     "url": "git+https://github.com/Klievan/porter-google-mcp.git"
   },
-  "keywords": ["mcp", "model-context-protocol", "gmail", "google-calendar", "google-drive", "google-docs"],
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "gmail",
+    "google-calendar",
+    "google-drive",
+    "google-docs"
+  ],
   "type": "module",
   "exports": {
     ".": {
@@ -17,7 +24,12 @@
       "default": "./dist/index.js"
     }
   },
-  "files": ["dist"],
+  "bin": {
+    "porter-google-mcp": "dist/bin.js"
+  },
+  "files": [
+    "dist"
+  ],
   "engines": {
     "node": ">=22"
   },
@@ -33,5 +45,9 @@
     "@types/bun": "^1.3.13",
     "@types/node": "^22.0.0",
     "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
   }
 }

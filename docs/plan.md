@@ -236,12 +236,18 @@ imports them from Porter, so there is one copy, not two.
      dependencies. Default paths and env vars are Porter's own
      (`PORTER_ACCOUNTS_FILE`, `PORTER_CREDENTIALS_DIR`,
      `PORTER_ALLOWED_ACCOUNTS`, `PORTER_CANARY_TOKEN`).
-   - 2b: the generic mail and calendar tools on `@modelcontextprotocol/sdk`
-     built per session, with a stdio entry.
-     Carried-over gaps to close there (found in review of 2a): the Date,
-     Message-ID, In-Reply-To, References and meeting-link fields are
-     sender-written but not datamarked; the To header is not scanned; and
-     datamarking marks spaces only, not newlines or tabs.
+   - 2b (done): the read-only mail and calendar tools on
+     `@modelcontextprotocol/sdk`, built per session, with a stdio bin.
+     Only green tools: drafts, labels and sends go through the Approver,
+     so they arrive with it in step 3, not here. With several accounts
+     connected, a call must name one; ids are checked before they reach a
+     URL path. The gaps found in review of 2a: Date is datamarked;
+     Message-ID, In-Reply-To and References are no longer returned (a
+     reply names the Gmail id it answers and Porter reads the headers from
+     Gmail itself); To is scanned; a meeting link is kept only if it is a
+     bare https URL. Newlines are not marked, by choice: a line almost
+     always has a space in it, and marking newlines would change how
+     bodies read for no measured gain.
    - 2c: the assistant this came from imports Porter and drops its copies,
      with no behaviour change. Done outside this repo.
 3. Approver interface in core; the `ask`
