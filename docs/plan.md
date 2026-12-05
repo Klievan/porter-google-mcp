@@ -315,8 +315,11 @@ imports them from Porter, so there is one copy, not two.
    AES-256-GCM and bound to their account. The key is one random value per
    install, kept in the OS secret store through `@napi-rs/keyring` (macOS
    Keychain, Linux Secret Service, Windows Credential Manager). With no
-   store, Porter stops; `PORTER_KEY_FILE` opts in to a key file. Plain files
-   from before are sealed on first read. Still to do:
+   store, Porter stops; `PORTER_KEY_FILE` opts in to a key file. On Linux
+   the store is pinned to the Secret Service (the library would otherwise
+   fall back to the kernel keyring, which a reboot clears), and a new key is
+   never minted while sealed tokens exist. Plain files from before are
+   sealed on first read. Still to do:
    multi-client accounts: External client, account records naming their
    client, reauth per account.
 5. CLI onboarding, so adding a workspace is easy for anyone. **Started
@@ -325,7 +328,7 @@ imports them from Porter, so there is one copy, not two.
    hint), and a grant missing a needed scope refused. Scopes are now only
    what the tools use: `gmail.modify` and `calendar` (or their read-only
    versions), plus identity. `tasks` is left out because no tool uses it.
-   Still to do: `--client <name>` and encryption at rest, which need step 4,
+   Still to do: `--client <name>`, which needs step 4's multi-client accounts,
    and write tools must check that an account's granted scopes allow the
    write before calling Google. Originally:
    `porter-google-mcp setup` (one time: walks through the Cloud Console pages

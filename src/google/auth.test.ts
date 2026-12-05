@@ -146,3 +146,24 @@ describe("tokens at rest", () => {
     await expect(auth.loadCredentials("a2@example.com")).rejects.toThrow(/could not be decrypted/);
   });
 });
+
+describe("migration when the key cannot be had", () => {
+  /** A failed key fetch must leave the plain file exactly as it was, not lose it. */
+  test("the plain file is left byte for byte, and the error says why", async () => {
+    const { mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
+    const file = join(dir, "credentials", auth.credentialsFileName("keep@example.com"));
+    mkdirSync(join(dir, "credentials"), { recursive: true });
+    const original = JSON.stringify({ type: "authorized_user", client_id: "c", client_secret: "s", refresh_token: "rt-keep" });
+    writeFileSync(file, original);
+    const saved = process.env.PORTER_KEY_FILE;
+    const bad = join(dir, "bad.key");
+    writeFileSync(bad, "c2hvcnQ=");
+    process.env.PORTER_KEY_FILE = bad;
+    try {
+      await expect(auth.loadCredentials("keep@example.com")).rejects.toThrow(/damaged/);
+      expect(readFileSync(file, "utf8")).toBe(original);
+    } finally {
+      process.env.PORTER_KEY_FILE = saved!;
+    }
+  });
+});

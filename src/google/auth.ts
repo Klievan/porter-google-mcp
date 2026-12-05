@@ -4,7 +4,8 @@
 //
 // The on-disk format is plain JSON, located by the env vars below.
 
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { chmod, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { isSealed, seal, tokenKey, unseal } from "../core/secrets.ts";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -116,10 +117,34 @@ export async function loadCredentials(email: string): Promise<StoredCredential> 
   const stored: unknown = JSON.parse(await readFile(file, "utf-8"));
   if (isSealed(stored)) return JSON.parse(unseal(stored, await tokenKey(), email.toLowerCase())) as StoredCredential;
   // Plain JSON from before encryption: seal it now, so a token stays in
-  // the clear only until the first time it is used.
+  // the clear only until the first time it is used. (Which also means a
+  // plain file dropped here is taken as genuine; anyone able to do that can
+  // already write to this user's home directory.)
   const plain = stored as StoredCredential;
   await writeSealed(file, plain, email);
   return plain;
+}
+
+/**
+ * A new token key may be made only while no token is sealed with an old one.
+ * Otherwise a key that went missing would be silently replaced and every
+ * existing token would stop opening.
+ */
+async function noSealedTokens(): Promise<boolean> {
+  let names: string[];
+  try {
+    names = await readdir(credentialsDir());
+  } catch {
+    return true;
+  }
+  for (const n of names.filter((n) => n.endsWith(".json"))) {
+    try {
+      if (isSealed(JSON.parse(await readFile(join(credentialsDir(), n), "utf-8")))) return false;
+    } catch {
+      return false; // unreadable: assume it might matter
+    }
+  }
+  return true;
 }
 
 /**
@@ -127,8 +152,10 @@ export async function loadCredentials(email: string): Promise<StoredCredential> 
  * leaves the old file rather than half of a new one.
  */
 async function writeSealed(file: string, credentials: StoredCredential, email: string): Promise<void> {
-  const sealed = seal(JSON.stringify(credentials), await tokenKey(), email.toLowerCase());
-  const tmp = `${file}.${process.pid}.tmp`;
+  const sealed = seal(JSON.stringify(credentials), await tokenKey(noSealedTokens), email.toLowerCase());
+  // Random, not only the pid: sessions share one process, and two saves of
+  // one account at once would otherwise write the same temp file.
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   await writeFile(tmp, JSON.stringify(sealed, null, 2), { mode: 0o600 });
   await chmod(tmp, 0o600);
   await rename(tmp, file);

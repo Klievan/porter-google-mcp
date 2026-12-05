@@ -1,6 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { seal, tokenKey, unseal } from "./secrets.ts";
@@ -31,13 +31,13 @@ describe("tokenKey from a key file", () => {
     const saved = process.env.PORTER_KEY_FILE;
     process.env.PORTER_KEY_FILE = path;
     try {
-      const k1 = await tokenKey();
+      const k1 = await tokenKey(async () => true);
       expect(k1.length).toBe(32);
       expect(statSync(path).mode & 0o777).toBe(0o600);
       expect(Buffer.from(readFileSync(path, "utf8"), "base64").equals(k1)).toBe(true);
       expect(await tokenKey()).toEqual(k1);
     } finally {
-      process.env.PORTER_KEY_FILE = saved;
+      process.env.PORTER_KEY_FILE = saved!;
     }
   });
 
@@ -47,9 +47,58 @@ describe("tokenKey from a key file", () => {
     const saved = process.env.PORTER_KEY_FILE;
     process.env.PORTER_KEY_FILE = path;
     try {
-      await expect(tokenKey()).rejects.toThrow(/not 32 bytes/);
+      await expect(tokenKey()).rejects.toThrow(/damaged/);
     } finally {
-      process.env.PORTER_KEY_FILE = saved;
+      process.env.PORTER_KEY_FILE = saved!;
+    }
+  });
+});
+
+describe("tokenKey from the OS keychain (library mocked)", () => {
+  // The real store is never touched: the library is replaced, and the test
+  // checks the replacement is what gets loaded before relying on it.
+  let stored: string | null = null;
+  let options: unknown = null;
+  let fail = false;
+  mock.module("@napi-rs/keyring", () => ({
+    AsyncEntry: class {
+      constructor(_s: string, _a: string, o: unknown) { options = o; }
+      async getPassword() { if (fail) throw new Error("locked"); return stored; }
+      async setPassword(p: string) { stored = p; }
+    },
+  }));
+
+  async function viaKeychain<T>(fn: () => Promise<T>): Promise<T> {
+    const saved = process.env.PORTER_KEY_FILE;
+    delete process.env.PORTER_KEY_FILE;
+    try {
+      const lib = await import("@napi-rs/keyring");
+      if (!String(lib.AsyncEntry).includes("locked")) throw new Error("keyring mock not active; refusing to touch the real store");
+      return await fn();
+    } finally {
+      process.env.PORTER_KEY_FILE = saved!;
+    }
+  }
+
+  test("pins Linux to the Secret Service, and uses the key it finds", async () => {
+    const key = randomBytes(32);
+    stored = key.toString("base64");
+    const got = await viaKeychain(() => tokenKey());
+    expect(got.equals(key)).toBe(true);
+    expect(options).toEqual({ linux: { store: "secret-service" } });
+  });
+});
+
+describe("a missing or damaged key is never replaced while tokens need it", () => {
+  test("no key file and no permission to create one: refused, nothing written", async () => {
+    const path = join(mkdtempSync(join(tmpdir(), "porter-k-")), "token.key");
+    const saved = process.env.PORTER_KEY_FILE;
+    process.env.PORTER_KEY_FILE = path;
+    try {
+      await expect(tokenKey(async () => false)).rejects.toThrow(/sealed tokens exist/);
+      expect(existsSync(path)).toBe(false);
+    } finally {
+      process.env.PORTER_KEY_FILE = saved!;
     }
   });
 });

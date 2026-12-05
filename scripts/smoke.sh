@@ -49,6 +49,9 @@ p.stdout.on('data', (d) => {
 });
 send({ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '0' } } });
 "
+# The keychain library is loaded lazily, so nothing above touched it. Load
+# it the way the installed package will, without using the store.
+node --input-type=module -e "const m = await import('@napi-rs/keyring'); if (typeof m.AsyncEntry !== 'function') process.exit(1)" || { echo "smoke: keyring module did not load"; exit 1; }
 # The commands, under Node: dist/bin.js imports cli.js dynamically, and only
 # running it proves the build rewrote that import.
 node ./node_modules/.bin/porter-google-mcp help 2>&1 | grep -q "porter-google-mcp add" || { echo "smoke: help did not run"; exit 1; }
