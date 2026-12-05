@@ -134,8 +134,8 @@ async function noSealedTokens(): Promise<boolean> {
   let names: string[];
   try {
     names = await readdir(credentialsDir());
-  } catch {
-    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ENOENT"; // unreadable is not empty
   }
   for (const n of names.filter((n) => n.endsWith(".json"))) {
     try {

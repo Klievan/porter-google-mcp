@@ -97,8 +97,17 @@ async function fromFile(path: string, mayCreate: MayCreate): Promise<Buffer> {
 }
 
 // A keychain that wants a person to click Allow (macOS, after node changed)
-// would otherwise hang the tool call until someone does.
+// would otherwise hang the tool call until someone does. The abort signal
+// may not reach a native call already blocked on that dialog, so the call
+// is also raced against a timer, which returns control either way.
 const KEYCHAIN_TIMEOUT = 60_000;
+const timed = <T>(p: Promise<T>): Promise<T> => {
+  let t: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    p,
+    new Promise<T>((_, reject) => { t = setTimeout(() => reject(new Error("the OS keychain did not answer within a minute (an Allow prompt may be waiting)")), KEYCHAIN_TIMEOUT); }),
+  ]).finally(() => clearTimeout(t));
+};
 
 async function fromKeychain(mayCreate: MayCreate): Promise<Buffer> {
   let existing: string | null;
@@ -108,7 +117,7 @@ async function fromKeychain(mayCreate: MayCreate): Promise<Buffer> {
     // when the keychain is actually needed, not on import.
     const { AsyncEntry } = await import("@napi-rs/keyring");
     entry = new AsyncEntry(SERVICE, ACCOUNT, { linux: { store: "secret-service" } });
-    existing = await entry.getPassword(AbortSignal.timeout(KEYCHAIN_TIMEOUT));
+    existing = await timed(entry.getPassword(AbortSignal.timeout(KEYCHAIN_TIMEOUT)));
   } catch (e) {
     throw new Error(
       `Porter keeps its token key in the OS keychain, and none could be used (${String(e).slice(0, 160)}). ` +
@@ -121,13 +130,18 @@ async function fromKeychain(mayCreate: MayCreate): Promise<Buffer> {
   // ponytail: two processes on their very first run can both create a key,
   // and the loser may seal a token with its own. Read back after writing to
   // narrow it; a lock file would close it if this ever bites.
-  await entry.setPassword(randomBytes(32).toString("base64"), AbortSignal.timeout(KEYCHAIN_TIMEOUT));
-  const stored = await entry.getPassword(AbortSignal.timeout(KEYCHAIN_TIMEOUT));
+  await timed(entry.setPassword(randomBytes(32).toString("base64"), AbortSignal.timeout(KEYCHAIN_TIMEOUT)));
+  const stored = await timed(entry.getPassword(AbortSignal.timeout(KEYCHAIN_TIMEOUT)));
   if (!stored) throw new Error("the token key was written to the OS keychain but could not be read back");
   return decodeKey(stored, "the OS keychain");
 }
 
 let cached: { source: string; key: Promise<Buffer> } | undefined;
+
+/** Drop the key held in memory, so the next use fetches it again. */
+export function forgetTokenKey(): void {
+  cached = undefined;
+}
 
 /** The install's token key, fetched once per process and per source. */
 export function tokenKey(mayCreate: MayCreate = async () => false): Promise<Buffer> {

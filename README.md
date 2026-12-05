@@ -76,7 +76,9 @@ macOS Keychain, the Secret Service on Linux (GNOME Keyring or KWallet), or
 the Windows Credential Manager. On a Linux machine without a Secret Service,
 Porter stops instead of storing tokens in the clear; set `PORTER_KEY_FILE`
 to a path to use a key file instead, which is weaker, since whoever can read
-the tokens can usually read the key too.
+the tokens can usually read the key too. Back up the keychain entry
+(`porter-google-mcp`) along with the token files: without it they cannot be
+opened, and Porter will not make a new key while they exist.
 
 ## Development
 

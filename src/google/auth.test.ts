@@ -167,3 +167,27 @@ describe("migration when the key cannot be had", () => {
     }
   });
 });
+
+describe("the key that sealed existing tokens", () => {
+  /** The guard against losing every token: a lost key is an error, not a fresh start. */
+  test("with tokens sealed and the key gone, saving another account is refused", async () => {
+    const { rmSync: rm, mkdtempSync: mk } = await import("node:fs");
+    const { forgetTokenKey } = await import("../core/secrets.ts");
+    const saved = process.env.PORTER_KEY_FILE;
+    const fresh = mk(join(tmpdir(), "porter-lost-"));
+    const keyFile = join(fresh, "token.key");
+    process.env.PORTER_KEY_FILE = keyFile;
+    process.env.PORTER_CREDENTIALS_DIR = join(fresh, "credentials"); // beforeEach restores it
+    forgetTokenKey();
+    try {
+      await auth.saveCredentials({ email: "first@example.com", clientId: "c", clientSecret: "s", refreshToken: "r1", scopes: [] });
+      rm(keyFile);
+      forgetTokenKey();
+      await expect(auth.saveCredentials({ email: "second@example.com", clientId: "c", clientSecret: "s", refreshToken: "r2", scopes: [] }))
+        .rejects.toThrow(/sealed tokens exist/);
+    } finally {
+      process.env.PORTER_KEY_FILE = saved!;
+      forgetTokenKey();
+    }
+  });
+});
