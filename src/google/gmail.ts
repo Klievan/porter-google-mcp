@@ -60,9 +60,11 @@ export function addressOf(from: string): string {
 export const MAX_SEND_BODY_CHARS = 20_000;
 // Characters that draw nothing: format characters, variation selectors,
 // fillers and the like (Default_Ignorable_Code_Point), plus the braille
-// blank, which draws an empty cell. The zero-width joiner is spared because
-// emoji sequences need it; the blank-line rule counts it as blank instead.
-const INVISIBLE = /(?!\u200D)[\p{Default_Ignorable_Code_Point}\p{Cf}\u2800]/u;
+// blank, which draws an empty cell. Spared, because ordinary text needs
+// them: the zero-width joiner and the emoji variation selector (as in a
+// red heart), and the non-joiner that Persian and some Indic scripts use.
+// The blank-line rule counts them as blank, so they cannot pad either.
+const INVISIBLE = /(?![\u200C\u200D\uFE0F])[\p{Default_Ignorable_Code_Point}\p{Cf}\u2800]/u;
 // A run of spaces long enough to wrap into empty screen rows.
 const LONG_SPACE = /[^\S\n]{41,}/;
 
@@ -81,7 +83,7 @@ export function unshowable(subject: string, body: string, opts: { send?: boolean
   if (/[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u2028\u2029]/.test(b)) return "the body has control characters (other than line breaks and tabs)";
   if (INVISIBLE.test(b)) return "the body has invisible or direction-changing characters";
   // Blank means any whitespace, Unicode spaces included, or a lone joiner.
-  if (/\n(?:(?:[^\S\n]|\u200D)*\n){4,}/.test(b)) return "the body has more than three blank lines in a row";
+  if (/\n(?:(?:[^\S\n]|[\u200C\u200D\uFE0F])*\n){4,}/.test(b)) return "the body has more than three blank lines in a row";
   if (LONG_SPACE.test(b)) return "the body has a run of more than 40 spaces";
   if (opts.send && b.length > MAX_SEND_BODY_CHARS) return `the body is longer than ${MAX_SEND_BODY_CHARS} characters`;
   return undefined;

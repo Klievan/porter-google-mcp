@@ -32,6 +32,7 @@ let draftExtraHeaders: Array<{ name: string; value: string }> = [];
 let draftLaterBody = "the body";
 let draftLaterId = "dm";
 let draftTo = "bob@example.com";
+let draftFrom = "one@example.com";
 let draftPayload: Record<string, unknown> | null = null;
 
 /** Google, as far as these tests need it. */
@@ -43,6 +44,7 @@ function fakeGoogle() {
   draftLaterBody = "the body";
   draftLaterId = "dm";
   draftTo = "bob@example.com";
+  draftFrom = "one@example.com";
   draftPayload = null;
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
@@ -53,7 +55,7 @@ function fakeGoogle() {
     }
     if (url.includes("/drafts/") && !url.includes("/drafts/send")) {
       draftReads++;
-      const headers = [{ name: "From", value: "one@example.com" }, { name: "To", value: draftTo }, { name: "Subject", value: "Hi" }, ...draftExtraHeaders];
+      const headers = [{ name: "From", value: draftFrom }, { name: "To", value: draftTo }, { name: "Subject", value: "Hi" }, ...draftExtraHeaders];
       const payload = draftPayload ?? { mimeType: "text/plain", headers, body: { data: b64url(draftReads > 1 ? draftLaterBody : "the body") } };
       return new Response(JSON.stringify({ id: "d1", message: { id: draftReads > 1 ? draftLaterId : "dm", threadId: "t9", payload: { ...payload, headers } } }), { status: 200 });
     }
@@ -472,6 +474,12 @@ describe("what the approval can show", () => {
     }
   });
 
+  test("a red heart, a joined emoji and Persian text are fine", async () => {
+    fakeGoogle();
+    const r = await call(await connectAsking(askApprover, yes), "send_email", { ...base, body: "Thanks \u2764\uFE0F \u{1F469}\u200D\u{1F4BB} \u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645" });
+    expect(r.isError).toBe(false);
+  });
+
   test("a long body can still be drafted, only not sent from here", async () => {
     fakeGoogle();
     const r = await call(await connect(allowApprover), "draft_email", { ...base, body: "x".repeat(20_001) });
@@ -526,10 +534,11 @@ describe("what the approval can show", () => {
     for (const [name, value] of [["To", "\"\u001b[8m\" <bob@example.com>"], ["References", "<a@example.com>\u001b[1A\u001b[2K"], ["From", "one\u202E <one@example.com>"]]) {
       fakeGoogle();
       if (name === "To") draftTo = value!;
+      else if (name === "From") draftFrom = value!;
       else draftExtraHeaders = [{ name: name!, value: value! }];
       const shown: string[] = [];
       const r = await call(await connectAsking(askApprover, yes, shown), "send_draft", { draft_id: "d1", account: "one@example.com" });
-      expect(r.isError, name).toBe(true);
+      expect(r.text, name).toContain(`draft's ${name} line`);
       expect(shown, name).toEqual([]);
     }
   });
