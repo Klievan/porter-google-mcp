@@ -192,7 +192,8 @@ would change the recipients after approval.
 From the original: the account registry, token refresh and allowlist, and
 the consent flow (identity taken from the grant, not the login hint). Changes: an account names its OAuth client; tokens encrypted at rest;
 read-only can be set per account at consent so the token itself cannot write.
-Scopes: `gmail.modify`, `calendar`, `tasks`, `userinfo.email`, plus
+Scopes: `gmail.modify`, `calendar`, `userinfo.email` (`tasks` dropped on
+2026-12-05 until a tool uses it), plus
 `drive.readonly` (restricted, fine for In-production-unverified personal use,
 would need Google's security assessment for a verified public app).
 Note `drive.file` does not work for reading existing Docs.
@@ -288,7 +289,15 @@ imports them from Porter, so there is one copy, not two.
      That is why the spike can force the card.
 4. Multi-client accounts: External client, account records naming their
    client, reauth per account.
-5. CLI onboarding, so adding a workspace is easy for anyone:
+5. CLI onboarding, so adding a workspace is easy for anyone. **Started
+   (2026-12-05):** `setup`, `add [--read-only]` and `list` work against one
+   OAuth client, with PKCE, identity only from the grant (no fallback to the
+   hint), and a grant missing a needed scope refused. Scopes are now only
+   what the tools use: `gmail.modify` and `calendar` (or their read-only
+   versions), plus identity. `tasks` is left out because no tool uses it.
+   Still to do: `--client <name>` and encryption at rest, which need step 4,
+   and write tools must check that an account's granted scopes allow the
+   write before calling Google. Originally:
    `porter-google-mcp setup` (one time: walks through the Cloud Console pages
    in order, takes the client JSON and checks it; Google has no API to
    create a Desktop OAuth client, so this is guided, not scripted) and

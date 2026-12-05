@@ -19,8 +19,9 @@ Porter is an MCP server for Gmail, Google Calendar, Drive and Docs, built for
 people with more than one Google account and agents that should not send mail
 on their own say-so.
 
-> Status: early. Read-only mail and calendar tools work over stdio; nothing
-> can draft or send yet, because that waits for the approval step. The decisions are in
+> Status: early. Read-only mail and calendar tools work over stdio, and
+> `add` connects accounts; nothing can draft or send yet, because that
+> waits for the approval step. The decisions are in
 > [docs/plan.md](docs/plan.md); the Google layer comes out of a personal
 > assistant where it has run in daily use through 2026.
 
@@ -47,6 +48,21 @@ on their own say-so.
   which is why, by default, nothing leaves without your yes.
 - **Runs where you need it.** stdio for Claude Desktop and Claude Code,
   streamable HTTP with OAuth 2.1 for claude.ai custom connectors.
+
+## Try it
+
+Not on npm yet, so from a clone (Node 22 or newer, and bun to build):
+
+```bash
+bun install && bun run build
+node dist/bin.js setup               # how to create your own OAuth client, once
+node dist/bin.js setup ~/Downloads/client_secret_....json
+node dist/bin.js add                 # once per account; --read-only for a token that cannot write
+```
+
+`add` ends by printing the lines to paste into Claude Code or Claude
+Desktop. Tokens are stored as files only you can read (0600) under
+`~/.local/share/porter-google-mcp/`; encryption at rest comes later.
 
 ## Development
 
