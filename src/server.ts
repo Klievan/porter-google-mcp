@@ -12,7 +12,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import * as auth from "./google/auth.ts";
 import { approve, type Approver, type WriteTier } from "./core/approver.ts";
-import { datamark } from "./core/defenses.ts";
+import { datamark, stripDatamark } from "./core/defenses.ts";
 import { buildRfc2822, findUserLabel, refuseSystemName, replyHeaders, type GmailLabel } from "./google/gmail.ts";
 import {
   sanitizeCalendarEvent, sanitizeEmail,
@@ -236,14 +236,23 @@ export function buildServer(opts: ServerOptions = {}): McpServer {
     const approver = opts.approver;
     // Registered once the client has said what it can do, which is what an
     // Approver's offers() may depend on (red needs a client that can ask).
+    // Chained, so a handler set before this one still runs; once only, since
+    // a client that sends initialized twice would otherwise register twice.
+    let registered = false;
+    const previous = server.server.oninitialized;
     server.server.oninitialized = () => {
+      previous?.();
+      if (registered) return;
+      registered = true;
       const caps = server.server.getClientCapabilities() ?? {};
       const client = { canElicit: Boolean(caps.elicitation) };
+      // Only an exact true offers, as only an exact "allow" allows.
       const offered = (tier: WriteTier) => {
+        if (!approver.offers) return true;
         try {
-          return approver.offers?.(tier, client) ?? true;
+          return approver.offers(tier, client) === true;
         } catch {
-          return false; // an offers() that throws offers nothing
+          return false;
         }
       };
       if (offered("yellow")) registerYellow(server, approver);
@@ -270,9 +279,13 @@ async function ensureWritable(email: string, scope: string): Promise<void> {
   }
 }
 
-/** Bare addresses only: what the approval shows must be what Gmail sends to. */
+/**
+ * Bare addresses only: what the approval shows must be what Gmail sends to.
+ * Control and format characters are refused too: a right-to-left override
+ * makes an address display as something it is not.
+ */
 const ADDRESSES = z.string().min(3).max(2000)
-  .refine((v) => v.split(",").every((a) => /^[^\s<>"',;@]+@[^\s<>"',;@]+\.[^\s<>"',;@]+$/.test(a.trim())),
+  .refine((v) => !/[\p{Cc}\p{Cf}]/u.test(v) && v.split(",").every((a) => /^[^\s<>"',;@]+@[^\s<>"',;@]+\.[^\s<>"',;@]+$/.test(a.trim())),
     "comma-separated bare addresses, like a@example.com, without display names or the \uE000 marks from quoted text");
 
 function registerYellow(server: McpServer, approver: Approver) {
@@ -281,9 +294,9 @@ function registerYellow(server: McpServer, approver: Approver) {
    * Approver is never asked about something that would fail anyway, and
    * nothing reaches Google without its "allow".
    */
-  async function gated(tool: string, email: string, description: string, act: () => Promise<unknown>) {
+  async function gated(tool: string, email: string, description: string, signal: AbortSignal, act: () => Promise<unknown>) {
     await ensureWritable(email, "gmail.modify");
-    if (!(await approve(approver, { tool, tier: "yellow", account: email, description }))) {
+    if (!(await approve(approver, { tool, tier: "yellow", account: email, description }, { signal }))) {
       throw new Error(`not approved by the ${approver.name} approver; nothing was changed`);
     }
     return act();
@@ -294,9 +307,11 @@ function registerYellow(server: McpServer, approver: Approver) {
       description: `${verb} one message.`,
       inputSchema: { message_id: ID, account: ACCOUNT },
       annotations: YELLOW,
-    }, (a) => run(tool, async () => {
+    }, (a, extra) => run(tool, async () => {
       const email = await account(a.account);
-      await gated(tool, email, `${verb} message ${a.message_id} in ${email}.`, () =>
+      // ponytail: names the message by id only; fetch its From and Subject
+      // here if an approver that shows yellow to a person needs them.
+      await gated(tool, email, `${verb} message ${a.message_id} in ${email}.`, extra.signal, () =>
         auth.gmailPost(email, `messages/${a.message_id}/modify`, change));
       return { ok: true, message_id: a.message_id };
     }));
@@ -314,13 +329,13 @@ function registerYellow(server: McpServer, approver: Approver) {
       description: `${verb} one of the account's own labels ${verb === "Add" ? "to" : "from"} a message. By name; system labels are refused.`,
       inputSchema: { message_id: ID, label: LABEL, account: ACCOUNT },
       annotations: YELLOW,
-    }, (a) => run(tool, async () => {
+    }, (a, extra) => run(tool, async () => {
       const refused = refuseSystemName(a.label);
       if (refused) throw new Error(refused);
       const email = await account(a.account);
       const label = findUserLabel(await fetchLabels(email), a.label);
       if (!label) throw new Error(`no label named "${a.label}"; see list_labels, or create_label`);
-      await gated(tool, email, `${verb} label "${label.name}" ${verb === "Add" ? "to" : "from"} message ${a.message_id} in ${email}.`, () =>
+      await gated(tool, email, `${verb} label "${label.name}" ${verb === "Add" ? "to" : "from"} message ${a.message_id} in ${email}.`, extra.signal, () =>
         auth.gmailPost(email, `messages/${a.message_id}/modify`, { [key]: [label.id] }));
       return { ok: true, message_id: a.message_id, label: label.name };
     }));
@@ -330,15 +345,16 @@ function registerYellow(server: McpServer, approver: Approver) {
     description: "Create a label. Use / for nesting, e.g. Projects/Alpha.",
     inputSchema: { name: LABEL, account: ACCOUNT },
     annotations: YELLOW,
-  }, (a) => run("create_label", async () => {
-    const refused = refuseSystemName(a.name);
+  }, (a, extra) => run("create_label", async () => {
+    const name = a.name.trim();
+    const refused = refuseSystemName(name);
     if (refused) throw new Error(refused);
     const email = await account(a.account);
-    const existing = findUserLabel(await fetchLabels(email), a.name);
+    const existing = findUserLabel(await fetchLabels(email), name);
     if (existing) return { ok: true, label: existing.name, existed: true };
-    await gated("create_label", email, `Create label "${a.name}" in ${email}.`, () =>
-      auth.gmailPost(email, "labels", { name: a.name, labelListVisibility: "labelShow", messageListVisibility: "show" }));
-    return { ok: true, label: a.name };
+    await gated("create_label", email, `Create label "${name}" in ${email}.`, extra.signal, () =>
+      auth.gmailPost(email, "labels", { name, labelListVisibility: "labelShow", messageListVisibility: "show" }));
+    return { ok: true, label: name };
   }));
 
   server.registerTool("draft_email", {
@@ -351,7 +367,7 @@ function registerYellow(server: McpServer, approver: Approver) {
       account: ACCOUNT,
     },
     annotations: YELLOW,
-  }, (a) => run("draft_email", async () => {
+  }, (a, extra) => run("draft_email", async () => {
     const email = await account(a.account);
     // Threading is read off the message itself, never taken from the model:
     // see replyHeaders in src/google/gmail.ts for the drafts that taught this.
@@ -368,19 +384,26 @@ function registerYellow(server: McpServer, approver: Approver) {
         subject: h("subject"),
       });
     }
-    const subject = a.subject ?? thread?.subject ?? "";
+    // Cleaned once, and the same values go to the approval and the MIME:
+    // a model quoting mail it read copies the datamark, and buildRfc2822
+    // strips it, so describing the raw text would show one thing and draft
+    // another. Found in review.
+    const subject = stripDatamark(a.subject ?? thread?.subject ?? "");
+    const body = stripDatamark(a.body);
     const raw = buildRfc2822({
-      from: email, to: a.to, subject, body: a.body,
+      from: email, to: a.to, subject, body,
       ...(thread?.inReplyTo ? { inReplyTo: thread.inReplyTo } : {}),
       ...(thread?.references ? { references: thread.references } : {}),
     });
     const description = [
       `Create a draft in ${email} (not sent).`,
-      `To: ${a.to}`, `Subject: ${subject}`,
-      ...(a.reply_to ? [`In reply to message ${a.reply_to}`] : []),
-      "", a.body,
+      `From: ${email}`, `To: ${a.to}`, `Subject: ${subject}`,
+      ...(a.reply_to ? [`In reply to message ${a.reply_to} (thread ${thread?.threadId ?? "unknown"})`] : []),
+      ...(thread?.inReplyTo ? [`In-Reply-To: ${thread.inReplyTo}`] : []),
+      ...(thread?.references ? [`References: ${thread.references}`] : []),
+      "", body,
     ].join("\n");
-    const res = (await gated("draft_email", email, description, () =>
+    const res = (await gated("draft_email", email, description, extra.signal, () =>
       auth.gmailPost(email, "drafts", { message: { raw, ...(thread?.threadId ? { threadId: thread.threadId } : {}) } }))) as { id?: string };
     return { ok: true, draft_id: res.id ?? null, thread_id: thread?.threadId ?? null };
   }));

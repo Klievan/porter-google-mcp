@@ -249,6 +249,35 @@ describe("writes", () => {
     expect(seen[0].description).toContain("line one\nline two");
   });
 
+  /** Found in review: the approval showed the marks, the draft had them stripped. */
+  test("the approval shows exactly the subject and body that are drafted", async () => {
+    fakeGoogle();
+    const seen: any[] = [];
+    const client = await connect({ name: "custom", decide: (a) => { seen.push(a); return "allow"; } });
+    await call(client, "draft_email", { to: "bob@example.com", subject: "Re \uE000 plans", body: "as \uE000 you said", account: "one@example.com" });
+    const mime = Buffer.from(posts[0]!.body.message.raw, "base64url").toString("utf8");
+    expect(seen[0].description).toContain("Subject: Re plans");
+    expect(seen[0].description).toContain("as you said");
+    expect(seen[0].description).not.toContain("\uE000");
+    expect(mime).toContain("Subject: Re plans");
+    expect(mime.endsWith("as you said")).toBe(true);
+  });
+
+  /** Only an exact true offers, as only an exact "allow" allows. */
+  test("an offers() that throws, or answers anything but true, registers nothing", async () => {
+    for (const offers of [() => { throw new Error("x"); }, () => undefined, () => "yes"]) {
+      const approver = { name: "custom", offers, decide: () => "allow" } as unknown as Approver;
+      expect((await names(await connect(approver))).length).toBe(9);
+    }
+  });
+
+  test("an address with a direction override is refused", async () => {
+    fakeGoogle();
+    const r = await call(await connect(allowApprover), "draft_email", { to: "bob@example.com\u202E", subject: "s", body: "b", account: "one@example.com" });
+    expect(r.isError).toBe(true);
+    expect(posts).toEqual([]);
+  });
+
   /** Google would refuse with a 403 that reads like revoked access. */
   test("a read-only account is refused before Google is asked", async () => {
     await auth.saveCredentials({ email: "ro@example.com", clientId: "c", clientSecret: "s", refreshToken: "r",
@@ -290,6 +319,8 @@ describe("writes", () => {
     expect(r.isError).toBe(false);
     const { message } = posts[0]!.body;
     expect(message.threadId).toBe("t9");
+    const parentUrl = new URL(urls.find((u) => u.includes("/messages/parent"))!);
+    expect(parentUrl.searchParams.getAll("metadataHeaders")).toEqual(["Message-ID", "References", "Subject"]);
     const mime = Buffer.from(message.raw, "base64url").toString("utf8");
     expect(mime).toContain("From: one@example.com");
     expect(mime).toContain("Subject: Re: Plans");

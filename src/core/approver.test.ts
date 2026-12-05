@@ -20,7 +20,17 @@ describe("approve", () => {
   });
 
   test("no answer in time denies", async () => {
-    expect(await approve(with_(() => new Promise(() => {})), action, 20)).toBe(false);
+    expect(await approve(with_(() => new Promise(() => {})), action, { timeoutMs: 20 })).toBe(false);
+  });
+
+  /** The model was already told the call failed; acting now would surprise it and a retry would repeat it. */
+  test("a client that gave up denies, even if the approver then allows", async () => {
+    const ctl = new AbortController();
+    const slow = with_(() => new Promise((r) => setTimeout(() => r("allow"), 30)));
+    const p = approve(slow, action, { signal: ctl.signal });
+    ctl.abort();
+    expect(await p).toBe(false);
+    expect(await approve(with_(() => "allow"), action, { signal: AbortSignal.abort() })).toBe(false);
   });
 
   test("the approver cannot change what it was asked about", async () => {

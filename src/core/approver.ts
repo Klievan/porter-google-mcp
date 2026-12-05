@@ -41,8 +41,9 @@ export interface ClientContext {
 export interface Approver {
   readonly name: string;
   /**
-   * Whether tools of this tier are registered at all in a session. Omitted
-   * means yes. Asked once per session, after the client said what it can do.
+   * Whether tools of this tier are registered at all in a session. Only an
+   * exact true registers them; a method that is absent means yes. Asked
+   * once per session, after the client said what it can do.
    */
   offers?(tier: WriteTier, client: ClientContext): boolean;
   /** "allow" runs the action. Anything else, including a throw, denies. */
@@ -56,18 +57,27 @@ const TEN_MINUTES = 10 * 60_000;
  * time limit, false on everything else. The Approver gets a frozen copy, so
  * it cannot change what it was asked about after the fact.
  */
-export async function approve(approver: Approver, action: Action, timeoutMs = TEN_MINUTES): Promise<boolean> {
+export async function approve(approver: Approver, action: Action, opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
   try {
+    // The client gave up (cancelled, or its own timeout ran out): the model
+    // has been told the call failed, so acting now would surprise everyone
+    // and a retry would do it twice.
+    if (opts.signal?.aborted) return false;
     const decision = await Promise.race([
       Promise.resolve().then(() => approver.decide(Object.freeze({ ...action }))),
-      new Promise((resolve) => { timer = setTimeout(() => resolve("timeout"), timeoutMs); }),
+      new Promise((resolve) => { timer = setTimeout(() => resolve("timeout"), opts.timeoutMs ?? TEN_MINUTES); }),
+      new Promise((resolve) => { onAbort = () => resolve("aborted"); opts.signal?.addEventListener("abort", onAbort); }),
     ]);
-    return decision === "allow";
-  } catch {
+    return decision === "allow" && !opts.signal?.aborted;
+  } catch (e) {
+    // Still a deny; logged so an operator can see why every write fails.
+    console.error(`porter: the ${approver.name} approver threw, so ${action.tool} was denied: ${String(e).slice(0, 200)}`);
     return false;
   } finally {
     clearTimeout(timer);
+    if (onAbort) opts.signal?.removeEventListener("abort", onAbort);
   }
 }
 

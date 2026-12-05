@@ -8,9 +8,8 @@ use; that assistant then consumes Porter as a dependency.
 **Status: steps 3 and 5 started.** The Google layer, the read tools (mail
 and calendar, over stdio), `setup`/`add`/`list` on the command line, the
 Approver, and the yellow mail tools behind it are in, with tests. Nothing
-sends yet. The approval spike in `spike/`
-waits on client runs. Nothing writes or sends yet;
-that comes with the Approver. Read `docs/plan.md` before
+sends yet; the red tools come next. The approval spike in `spike/`
+waits on client runs. Read `docs/plan.md` before
 proposing anything: it records what was decided on 2026-12-04 and
 why, plus the decisions still open. Do not reopen a settled one as if it
 were an oversight; raise it as a question.
