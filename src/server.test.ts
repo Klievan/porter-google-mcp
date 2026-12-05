@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
 const dir = mkdtempSync(join(tmpdir(), "porter-server-"));
 process.env.PORTER_CREDENTIALS_DIR = join(dir, "credentials");
@@ -19,24 +20,35 @@ const env = () => {
 };
 const auth = await import("./google/auth.ts");
 const { buildServer } = await import("./server.ts");
-const { allowApprover, denyApprover, draftsOnlyApprover } = await import("./core/approver.ts");
+const { allowApprover, askApprover, denyApprover, draftsOnlyApprover } = await import("./core/approver.ts");
 type Approver = import("./core/approver.ts").Approver;
 
 const b64url = (s: string) => Buffer.from(s, "utf8").toString("base64").replace(/\+/g, "-").replace(/\//g, "_");
 const realFetch = globalThis.fetch;
 let urls: string[] = [];
 let posts: Array<{ url: string; body: any }> = [];
+let draftReads = 0;
+let draftExtraHeaders: Array<{ name: string; value: string }> = [];
+let draftLaterBody = "the body";
 
 /** Google, as far as these tests need it. */
 function fakeGoogle() {
   urls = [];
   posts = [];
+  draftReads = 0;
+  draftExtraHeaders = [];
+  draftLaterBody = "the body";
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     urls.push(url);
     if (init?.method === "POST" && !url.startsWith("https://oauth2")) {
       posts.push({ url, body: JSON.parse(String(init.body)) });
       return new Response(JSON.stringify({ id: "d1" }), { status: 200 });
+    }
+    if (url.includes("/drafts/") && !url.includes("/drafts/send")) {
+      draftReads++;
+      const headers = [{ name: "From", value: "one@example.com" }, { name: "To", value: "bob@example.com" }, { name: "Subject", value: "Hi" }, ...draftExtraHeaders];
+      return new Response(JSON.stringify({ id: "d1", message: { id: "dm", payload: { mimeType: "text/plain", headers, body: { data: b64url(draftReads > 1 ? draftLaterBody : "the body") } } } }), { status: 200 });
     }
     if (url.includes("/messages/parent")) {
       return new Response(JSON.stringify({
@@ -73,6 +85,17 @@ function fakeGoogle() {
 async function connect(approver?: Approver) {
   const [a, b] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test", version: "0" });
+  await Promise.all([buildServer({ approver }).connect(a), client.connect(b)]);
+  return client;
+}
+/** A client whose human answers every elicitation with `answer` (or throws). */
+async function connectAsking(approver: Approver, answer: () => unknown, shown: string[] = []) {
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test", version: "0" }, { capabilities: { elicitation: {} } });
+  client.setRequestHandler(ElicitRequestSchema, async (req) => {
+    shown.push((req.params as { message: string }).message);
+    return answer() as any;
+  });
   await Promise.all([buildServer({ approver }).connect(a), client.connect(b)]);
   return client;
 }
@@ -336,6 +359,78 @@ describe("writes", () => {
       expect(r.isError).toBe(true);
       expect(r.text).toContain("bare addresses");
     }
+    expect(posts).toEqual([]);
+  });
+});
+
+describe("sending", () => {
+  const yes = () => ({ action: "accept", content: { approve: true } });
+  const send = { to: "bob@example.com", subject: "Hi", body: "line one\nline two", account: "one@example.com" };
+
+  test("ask offers the send tools only to a client that can ask", async () => {
+    expect((await names(await connect(askApprover))).join(" ")).not.toMatch(/send/);
+    expect(await names(await connectAsking(askApprover, yes))).toEqual(expect.arrayContaining(["send_draft", "send_email"]));
+    expect((await names(await connectAsking(draftsOnlyApprover, yes))).join(" ")).not.toMatch(/send/);
+    const tools = (await (await connectAsking(askApprover, yes)).listTools()).tools;
+    expect(tools.find((t) => t.name === "send_email")!.annotations?.destructiveHint).toBe(true);
+  });
+
+  /** What the human approved is the exact bytes that go. */
+  test("on a yes, the shown message is the one sent", async () => {
+    fakeGoogle();
+    const shown: string[] = [];
+    const r = await call(await connectAsking(askApprover, yes, shown), "send_email", send);
+    expect(r.isError).toBe(false);
+    expect(shown[0]).toContain("To: bob@example.com");
+    expect(shown[0]).toContain("line one\nline two");
+    expect(posts.length).toBe(1);
+    expect(posts[0]!.url).toContain("/messages/send");
+    const mime = Buffer.from(posts[0]!.body.raw, "base64url").toString("utf8");
+    expect(mime).toContain("To: bob@example.com");
+    expect(mime.endsWith("line one\nline two")).toBe(true);
+  });
+
+  test("decline, cancel, an unticked box or a failing client sends nothing", async () => {
+    for (const answer of [
+      () => ({ action: "decline" }), () => ({ action: "cancel" }),
+      () => ({ action: "accept", content: { approve: false } }),
+      () => { throw new Error("client broke"); },
+    ]) {
+      fakeGoogle();
+      const r = await call(await connectAsking(askApprover, answer), "send_email", send);
+      expect(r.isError).toBe(true);
+      expect(r.text).toContain("nothing was sent");
+      expect(posts).toEqual([]);
+    }
+  });
+
+  test("a draft is shown as it stands and sent by id", async () => {
+    fakeGoogle();
+    const shown: string[] = [];
+    const r = await call(await connectAsking(askApprover, yes, shown), "send_draft", { draft_id: "d1", account: "one@example.com" });
+    expect(r.isError).toBe(false);
+    expect(shown[0]).toContain("To: bob@example.com");
+    expect(shown[0]).toContain("the body");
+    expect(posts).toEqual([{ url: expect.stringContaining("/drafts/send"), body: { id: "d1" } }]);
+  });
+
+  /** The approval cannot show a Cc, so the human is not asked about a draft that has one. */
+  test("a draft with a Cc is refused before anyone is asked", async () => {
+    fakeGoogle();
+    draftExtraHeaders = [{ name: "Cc", value: "eve@example.net" }];
+    const shown: string[] = [];
+    const r = await call(await connectAsking(askApprover, yes, shown), "send_draft", { draft_id: "d1", account: "one@example.com" });
+    expect(r.text).toContain("Cc");
+    expect(shown).toEqual([]);
+    expect(posts).toEqual([]);
+  });
+
+  test("a draft that changed after the yes is not sent", async () => {
+    fakeGoogle();
+    draftLaterBody = "something else entirely";
+    const r = await call(await connectAsking(askApprover, yes), "send_draft", { draft_id: "d1", account: "one@example.com" });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("changed after it was approved");
     expect(posts).toEqual([]);
   });
 });

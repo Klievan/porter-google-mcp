@@ -11,9 +11,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import * as auth from "./google/auth.ts";
-import { approve, type Approver, type WriteTier } from "./core/approver.ts";
+import { approve, type Approver, type ClientContext, type Session, type WriteTier } from "./core/approver.ts";
 import { datamark, stripDatamark } from "./core/defenses.ts";
-import { buildRfc2822, findUserLabel, refuseSystemName, replyHeaders, type GmailLabel } from "./google/gmail.ts";
+import { addressOf, buildRfc2822, draftMismatch, findUserLabel, refuseSystemName, replyHeaders, type GmailLabel } from "./google/gmail.ts";
+import { extractEmailBody } from "./google/sanitize.ts";
 import {
   sanitizeCalendarEvent, sanitizeEmail,
   type CalendarEventRaw, type GmailMessageFull, type SanitizedEmail,
@@ -27,6 +28,7 @@ const fail = (message: string): Result => ({ content: [{ type: "text", text: JSO
 
 const READ = { readOnlyHint: true, destructiveHint: false, openWorldHint: true } as const;
 const YELLOW = { readOnlyHint: false, destructiveHint: false, openWorldHint: true } as const;
+const RED = { readOnlyHint: false, destructiveHint: true, openWorldHint: true } as const;
 
 /**
  * Which mailbox to act on. With one account connected it is that one; with
@@ -259,7 +261,9 @@ export function buildServer(opts: ServerOptions = {}): McpServer {
           return false;
         }
       };
-      if (offered("yellow")) registerYellow(server, approver);
+      const gate = makeGate(server, approver, client);
+      if (offered("yellow")) registerYellow(server, gate);
+      if (offered("red")) registerRed(server, gate);
     };
   }
 
@@ -292,20 +296,94 @@ const ADDRESSES = z.string().min(3).max(2000)
   .refine((v) => !/[\p{Cc}\p{Cf}]/u.test(v) && v.split(",").every((a) => /^[^\s<>"',;@]+@[^\s<>"',;@]+\.[^\s<>"',;@]+$/.test(a.trim())),
     "comma-separated bare addresses, like a@example.com, without display names or the \uE000 marks from quoted text");
 
-function registerYellow(server: McpServer, approver: Approver) {
-  /**
-   * Check the account, ask the Approver, then act. The order matters: the
-   * Approver is never asked about something that would fail anyway, and
-   * nothing reaches Google without its "allow".
-   */
-  async function gated(tool: string, email: string, description: string, signal: AbortSignal, act: () => Promise<unknown>) {
+const TEN_MINUTES = 10 * 60_000;
+
+/**
+ * Check the account, ask the Approver, then act. The order matters: the
+ * Approver is never asked about something that would fail anyway, and
+ * nothing reaches Google without its "allow".
+ *
+ * Where the client can ask, the Approver gets an elicit bound to this
+ * session and this call: the human sees the description as written, ticks
+ * one box, and a client that gives up cancels the question.
+ */
+function makeGate(server: McpServer, approver: Approver, client: ClientContext) {
+  return async function gated(
+    tool: string, tier: WriteTier, email: string, description: string, signal: AbortSignal, act: () => Promise<unknown>,
+  ) {
     await ensureWritable(email, "gmail.modify");
-    if (!(await approve(approver, { tool, tier: "yellow", account: email, description }, { signal }))) {
-      throw new Error(`not approved by the ${approver.name} approver; nothing was changed`);
+    const session: Session = {
+      ...client,
+      ...(client.canElicit ? {
+        elicit: (message: string) => server.server.elicitInput({
+          mode: "form",
+          message,
+          requestedSchema: {
+            type: "object",
+            properties: { approve: { type: "boolean", title: "Send it", description: "Tick to approve exactly what is shown above." } },
+            required: ["approve"],
+          },
+        }, { timeout: TEN_MINUTES, signal }),
+      } : {}),
+    };
+    if (!(await approve(approver, { tool, tier, account: email, description }, { signal, session }))) {
+      throw new Error(`not approved by the ${approver.name} approver; nothing was ${tier === "red" ? "sent" : "changed"}`);
     }
     return act();
-  }
+  };
+}
+type Gate = ReturnType<typeof makeGate>;
 
+const MESSAGE_INPUT = {
+  to: ADDRESSES,
+  subject: z.string().max(998).optional().describe("Optional for a reply: defaults to Re: and the original subject."),
+  body: z.string().max(100_000),
+  reply_to: ID.optional().describe("Gmail message id this answers."),
+  account: ACCOUNT,
+};
+
+/**
+ * One message, built once. The description and the MIME come from the same
+ * cleaned values, and what is approved is these exact bytes: nothing is
+ * rebuilt after the decision.
+ */
+async function composeMessage(email: string, a: { to: string; subject?: string; body: string; reply_to?: string }) {
+  // Threading is read off the message itself, never taken from the model:
+  // see replyHeaders in src/google/gmail.ts for the drafts that taught this.
+  let thread: ReturnType<typeof replyHeaders> | undefined;
+  if (a.reply_to) {
+    const parent = (await auth.gmailFetch(email, `messages/${a.reply_to}`, {
+      format: "metadata", metadataHeaders: ["Message-ID", "References", "Subject"],
+    })) as GmailMessageFull;
+    const h = (n: string) => parent.payload?.headers?.find((x) => x.name.toLowerCase() === n)?.value ?? null;
+    thread = replyHeaders({
+      threadId: parent.threadId ?? null,
+      messageIdHeader: h("message-id"),
+      references: h("references"),
+      subject: h("subject"),
+    });
+  }
+  // Cleaned once, and the same values go to the approval and the MIME: a
+  // model quoting mail it read copies the datamark, and buildRfc2822 strips
+  // it, so describing the raw text would show one thing and write another.
+  const subject = stripDatamark(a.subject ?? thread?.subject ?? "");
+  const body = stripDatamark(a.body);
+  const raw = buildRfc2822({
+    from: email, to: a.to, subject, body,
+    ...(thread?.inReplyTo ? { inReplyTo: thread.inReplyTo } : {}),
+    ...(thread?.references ? { references: thread.references } : {}),
+  });
+  const details = [
+    `From: ${email}`, `To: ${a.to}`, `Subject: ${subject}`,
+    ...(a.reply_to ? [`In reply to message ${a.reply_to} (thread ${thread?.threadId ?? "unknown"})`] : []),
+    ...(thread?.inReplyTo ? [`In-Reply-To: ${thread.inReplyTo}`] : []),
+    ...(thread?.references ? [`References: ${thread.references}`] : []),
+    "", body,
+  ].join("\n");
+  return { raw, threadId: thread?.threadId, details };
+}
+
+function registerYellow(server: McpServer, gated: Gate) {
   const modify = (tool: string, verb: string, change: { addLabelIds?: string[]; removeLabelIds?: string[] }) =>
     server.registerTool(tool, {
       description: `${verb} one message.`,
@@ -315,7 +393,7 @@ function registerYellow(server: McpServer, approver: Approver) {
       const email = await account(a.account);
       // ponytail: names the message by id only; fetch its From and Subject
       // here if an approver that shows yellow to a person needs them.
-      await gated(tool, email, `${verb} message ${a.message_id} in ${email}.`, extra.signal, () =>
+      await gated(tool, "yellow", email, `${verb} message ${a.message_id} in ${email}.`, extra.signal, () =>
         auth.gmailPost(email, `messages/${a.message_id}/modify`, change));
       return { ok: true, message_id: a.message_id };
     }));
@@ -339,7 +417,7 @@ function registerYellow(server: McpServer, approver: Approver) {
       const email = await account(a.account);
       const label = findUserLabel(await fetchLabels(email), a.label);
       if (!label) throw new Error(`no label named "${a.label}"; see list_labels, or create_label`);
-      await gated(tool, email, `${verb} label "${label.name}" ${verb === "Add" ? "to" : "from"} message ${a.message_id} in ${email}.`, extra.signal, () =>
+      await gated(tool, "yellow", email, `${verb} label "${label.name}" ${verb === "Add" ? "to" : "from"} message ${a.message_id} in ${email}.`, extra.signal, () =>
         auth.gmailPost(email, `messages/${a.message_id}/modify`, { [key]: [label.id] }));
       return { ok: true, message_id: a.message_id, label: label.name };
     }));
@@ -356,59 +434,66 @@ function registerYellow(server: McpServer, approver: Approver) {
     const email = await account(a.account);
     const existing = findUserLabel(await fetchLabels(email), name);
     if (existing) return { ok: true, label: existing.name, existed: true };
-    await gated("create_label", email, `Create label "${name}" in ${email}.`, extra.signal, () =>
+    await gated("create_label", "yellow", email, `Create label "${name}" in ${email}.`, extra.signal, () =>
       auth.gmailPost(email, "labels", { name, labelListVisibility: "labelShow", messageListVisibility: "show" }));
     return { ok: true, label: name };
   }));
 
   server.registerTool("draft_email", {
     description: "Write a draft in the account's Drafts; nothing is sent. To answer a message, pass its id as reply_to and Porter threads the reply itself. Plain text only.",
-    inputSchema: {
-      to: ADDRESSES,
-      subject: z.string().max(998).optional().describe("Optional for a reply: defaults to Re: and the original subject."),
-      body: z.string().max(100_000),
-      reply_to: ID.optional().describe("Gmail message id this answers."),
-      account: ACCOUNT,
-    },
+    inputSchema: MESSAGE_INPUT,
     annotations: YELLOW,
   }, (a, extra) => run("draft_email", async () => {
     const email = await account(a.account);
-    // Threading is read off the message itself, never taken from the model:
-    // see replyHeaders in src/google/gmail.ts for the drafts that taught this.
-    let thread: ReturnType<typeof replyHeaders> | undefined;
-    if (a.reply_to) {
-      const parent = (await auth.gmailFetch(email, `messages/${a.reply_to}`, {
-        format: "metadata", metadataHeaders: ["Message-ID", "References", "Subject"],
-      })) as GmailMessageFull;
-      const h = (n: string) => parent.payload?.headers?.find((x) => x.name.toLowerCase() === n)?.value ?? null;
-      thread = replyHeaders({
-        threadId: parent.threadId ?? null,
-        messageIdHeader: h("message-id"),
-        references: h("references"),
-        subject: h("subject"),
-      });
-    }
-    // Cleaned once, and the same values go to the approval and the MIME:
-    // a model quoting mail it read copies the datamark, and buildRfc2822
-    // strips it, so describing the raw text would show one thing and draft
-    // another. Found in review.
-    const subject = stripDatamark(a.subject ?? thread?.subject ?? "");
-    const body = stripDatamark(a.body);
-    const raw = buildRfc2822({
-      from: email, to: a.to, subject, body,
-      ...(thread?.inReplyTo ? { inReplyTo: thread.inReplyTo } : {}),
-      ...(thread?.references ? { references: thread.references } : {}),
+    const m = await composeMessage(email, a);
+    const res = (await gated("draft_email", "yellow", email, `Create a draft in ${email} (not sent).\n${m.details}`, extra.signal, () =>
+      auth.gmailPost(email, "drafts", { message: { raw: m.raw, ...(m.threadId ? { threadId: m.threadId } : {}) } }))) as { id?: string };
+    return { ok: true, draft_id: res.id ?? null, thread_id: m.threadId ?? null };
+  }));
+}
+
+// ─── Red: it leaves the mailbox ─────────────────────────────────────────────
+
+function registerRed(server: McpServer, gated: Gate) {
+  server.registerTool("send_email", {
+    description: "Send an email. The human approves the exact message first; if they decline, nothing is sent. To answer a message, pass its id as reply_to. Plain text only.",
+    inputSchema: MESSAGE_INPUT,
+    annotations: RED,
+  }, (a, extra) => run("send_email", async () => {
+    const email = await account(a.account);
+    const m = await composeMessage(email, a);
+    const res = (await gated("send_email", "red", email, `Send this email now from ${email}.\n${m.details}`, extra.signal, () =>
+      auth.gmailPost(email, "messages/send", { raw: m.raw, ...(m.threadId ? { threadId: m.threadId } : {}) }))) as { id?: string };
+    return { ok: true, sent: true, message_id: res.id ?? null, thread_id: m.threadId ?? null };
+  }));
+
+  server.registerTool("send_draft", {
+    description: "Send a draft as it stands. The human approves the draft's exact content first. Drafts with Cc, Bcc, Reply-To, attachments or HTML are refused, because the approval would not show them.",
+    inputSchema: { draft_id: ID, account: ACCOUNT },
+    annotations: RED,
+  }, (a, extra) => run("send_draft", async () => {
+    const email = await account(a.account);
+    const read = async () => ((await auth.gmailFetch(email, `drafts/${a.draft_id}`, { format: "full" })) as { message?: GmailMessageFull }).message;
+    const msg = await read();
+    const hdr = (n: string) => msg?.payload?.headers?.find((h) => h.name.toLowerCase() === n)?.value ?? "";
+    const to = hdr("to").split(",").map((x) => addressOf(x)).filter(Boolean).join(", ");
+    const subject = hdr("subject");
+    const body = extractEmailBody(msg?.payload);
+    // Refuses what the approval cannot show (Cc, Bcc, Reply-To, a foreign
+    // From, attachments, HTML) before anyone is asked.
+    const refused = draftMismatch(msg, to, body, email, subject);
+    if (refused) throw new Error(`this draft cannot be sent from here: ${refused}. Send it from Gmail, or make a plain draft with draft_email.`);
+    const description = [`Send this draft now from ${email}.`, `From: ${email}`, `To: ${to}`, `Subject: ${subject}`, "", body].join("\n");
+    await gated("send_draft", "red", email, description, extra.signal, async () => {
+      // Read again after the yes: if the draft changed while the human was
+      // looking, what they approved is no longer what would go.
+      // ponytail: a change in the milliseconds between this read and the
+      // send still goes through; closing that means sending these bytes
+      // with messages/send and deleting the draft.
+      const changed = draftMismatch(await read(), to, body, email, subject);
+      if (changed) throw new Error(`the draft changed after it was approved (${changed}); nothing was sent`);
+      return auth.gmailPost(email, "drafts/send", { id: a.draft_id });
     });
-    const description = [
-      `Create a draft in ${email} (not sent).`,
-      `From: ${email}`, `To: ${a.to}`, `Subject: ${subject}`,
-      ...(a.reply_to ? [`In reply to message ${a.reply_to} (thread ${thread?.threadId ?? "unknown"})`] : []),
-      ...(thread?.inReplyTo ? [`In-Reply-To: ${thread.inReplyTo}`] : []),
-      ...(thread?.references ? [`References: ${thread.references}`] : []),
-      "", body,
-    ].join("\n");
-    const res = (await gated("draft_email", email, description, extra.signal, () =>
-      auth.gmailPost(email, "drafts", { message: { raw, ...(thread?.threadId ? { threadId: thread.threadId } : {}) } }))) as { id?: string };
-    return { ok: true, draft_id: res.id ?? null, thread_id: thread?.threadId ?? null };
+    return { ok: true, sent: true, draft_id: a.draft_id };
   }));
 }

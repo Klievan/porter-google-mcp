@@ -42,11 +42,40 @@ describe("approve", () => {
 
 describe("built-in approvers", () => {
   const client = { canElicit: true };
-  test("deny offers nothing, drafts-only and ask offer yellow only (for now)", () => {
+  test("deny offers nothing, drafts-only yellow only, ask red only where it can ask", () => {
     expect(denyApprover.offers!("yellow", client)).toBe(false);
     expect(draftsOnlyApprover.offers!("yellow", client)).toBe(true);
     expect(draftsOnlyApprover.offers!("red", client)).toBe(false);
-    expect(askApprover.offers!("red", client)).toBe(false);
+    expect(askApprover.offers!("red", client)).toBe(true);
+    expect(askApprover.offers!("red", { canElicit: false })).toBe(false);
+  });
+
+  const red: Action = { ...action, tier: "red", tool: "send_email" };
+  const answering = (answer: unknown) => ({ canElicit: true, elicit: async () => answer as any });
+
+  test("ask sends only on accept with approve exactly true", async () => {
+    expect(await approve(askApprover, red, { session: answering({ action: "accept", content: { approve: true } }) })).toBe(true);
+    for (const answer of [
+      { action: "decline" }, { action: "cancel" }, { action: "accept" }, { action: "accept", content: {} },
+      { action: "accept", content: { approve: false } }, { action: "accept", content: { approve: "true" } },
+      { action: "accept", content: { approve: 1 } }, undefined,
+    ]) {
+      expect(await approve(askApprover, red, { session: answering(answer) }), JSON.stringify(answer)).toBe(false);
+    }
+  });
+
+  test("ask denies red when the session cannot ask, or the asking throws", async () => {
+    expect(await approve(askApprover, red, { session: { canElicit: false } })).toBe(false);
+    expect(await approve(askApprover, red)).toBe(false);
+    expect(await approve(askApprover, red, { session: { canElicit: true, elicit: async () => { throw new Error("x"); } } })).toBe(false);
+  });
+
+  test("ask shows the human the whole description", async () => {
+    let shown = "";
+    await approve(askApprover, { ...red, description: "To: b@example.com\n\nevery\nline" }, {
+      session: { canElicit: true, elicit: async (m) => { shown = m; return { action: "decline" }; } },
+    });
+    expect(shown).toBe("To: b@example.com\n\nevery\nline");
   });
 });
 

@@ -257,8 +257,14 @@ imports them from Porter, so there is one copy, not two.
    built-ins are `ask`, `drafts-only`, `deny` and `allow`, plus the yellow
    mail tools `draft_email`, `mark_read`, `mark_unread`, `archive_email`,
    `add_label`, `remove_label` and `create_label`. A write on an account
-   connected read-only is refused before Google is called. Next: the red
-   tools with `ask` through elicitation; the card after the spike; calendar
+   connected read-only is refused before Google is called. Then the red
+   tools `send_email` and `send_draft`. With `ask` they are registered only
+   for a client that declares elicitation, and they send only on accept
+   with `approve: true`. `send_email` sends the exact bytes that were
+   described. `send_draft` refuses what the approval cannot show, reads the
+   draft again after the yes, and refuses to send if it changed. Not yet
+   verified: that interactive Claude Code shows the whole body in its
+   prompt (spike step). Next: the card after the spike, then calendar
    writes, whose tier depends on the attendees per call.
    Originally: Approver interface in core; the `ask`
    chain (elicitation, approval card, no channel). Spike first, as a throwaway

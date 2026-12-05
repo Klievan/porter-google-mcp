@@ -38,6 +38,21 @@ export interface ClientContext {
   canElicit: boolean;
 }
 
+/** The human's answer to an elicitation, as the client returned it. */
+export interface ElicitAnswer {
+  action: string;
+  content?: Record<string, unknown>;
+}
+
+/**
+ * What decide() gets besides the action: the client, and a way to ask its
+ * human when it can. elicit is bound to this session and this call, so an
+ * Approver shared across sessions never asks the wrong person.
+ */
+export interface Session extends ClientContext {
+  elicit?: (message: string) => Promise<ElicitAnswer>;
+}
+
 export interface Approver {
   readonly name: string;
   /**
@@ -47,7 +62,7 @@ export interface Approver {
    */
   offers?(tier: WriteTier, client: ClientContext): boolean;
   /** "allow" runs the action. Anything else, including a throw, denies. */
-  decide(action: Readonly<Action>): unknown;
+  decide(action: Readonly<Action>, session: Session): unknown;
 }
 
 const TEN_MINUTES = 10 * 60_000;
@@ -57,7 +72,10 @@ const TEN_MINUTES = 10 * 60_000;
  * time limit, false on everything else. The Approver gets a frozen copy, so
  * it cannot change what it was asked about after the fact.
  */
-export async function approve(approver: Approver, action: Action, opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<boolean> {
+export async function approve(
+  approver: Approver, action: Action,
+  opts: { timeoutMs?: number; signal?: AbortSignal; session?: Session } = {},
+): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
   try {
@@ -66,7 +84,7 @@ export async function approve(approver: Approver, action: Action, opts: { timeou
     // and a retry would do it twice.
     if (opts.signal?.aborted) return false;
     const decision = await Promise.race([
-      Promise.resolve().then(() => approver.decide(Object.freeze({ ...action }))),
+      Promise.resolve().then(() => approver.decide(Object.freeze({ ...action }), opts.session ?? { canElicit: false })),
       new Promise((resolve) => { timer = setTimeout(() => resolve("timeout"), opts.timeoutMs ?? TEN_MINUTES); }),
       new Promise((resolve) => { onAbort = () => resolve("aborted"); opts.signal?.addEventListener("abort", onAbort); }),
     ]);
@@ -108,14 +126,22 @@ export const allowApprover: Approver = {
 
 /**
  * The default once writes are on: yellow runs, red asks the human in the
- * client. Red is offered only where the client can ask. Asking itself
- * (elicitation, then the approval card) arrives with the red tools; until
- * then red is neither offered nor allowed.
+ * client. Red is offered only where the client can ask, which today means
+ * elicitation; the MCP Apps approval card follows the spike. Elsewhere the
+ * send tools are not registered and the model can only draft.
+ *
+ * Allow only on accept with approve exactly true. Decline, cancel, an
+ * accept without the box ticked, or a string "true" all deny.
  */
 export const askApprover: Approver = {
   name: "ask",
-  offers: (tier) => tier === "yellow",
-  decide: (a) => (a.tier === "yellow" ? "allow" : "deny"),
+  offers: (tier, client) => tier === "yellow" || client.canElicit,
+  async decide(a, session) {
+    if (a.tier === "yellow") return "allow";
+    if (!session.elicit) return "deny"; // checked again here, not only at registration
+    const answer = await session.elicit(a.description);
+    return answer.action === "accept" && answer.content?.approve === true ? "allow" : "deny";
+  },
 };
 
 /**

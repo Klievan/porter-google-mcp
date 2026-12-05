@@ -21,8 +21,8 @@ on their own say-so.
 
 > Status: early. Mail and calendar reads work over stdio, and `add`
 > connects accounts. With writes turned on, Porter can draft, label,
-> archive and mark mail, each through the approval gate; nothing can send
-> yet. The decisions are in
+> archive and mark mail, and in a client that can ask you (Claude Code
+> today), send after your explicit yes. The decisions are in
 > [docs/plan.md](docs/plan.md); the Google layer comes out of a personal
 > assistant where it has run in daily use through 2026.
 
@@ -63,7 +63,8 @@ node dist/bin.js add                 # once per account; --read-only for a token
 
 `add` ends by printing the lines to paste into Claude Code or Claude
 Desktop. Porter starts read-only. To let it draft, label, archive and mark
-mail, set `PORTER_WRITES=on` in that config's environment. `PORTER_APPROVER`
+mail, and send where your client can ask you first, set `PORTER_WRITES=on`
+in that config's environment. `PORTER_APPROVER`
 then picks who approves: `ask` (the default), `drafts-only`, `deny`, or
 `allow`, which approves everything and is meant for a host that gates
 elsewhere. An app that embeds Porter passes its own approver to
