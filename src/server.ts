@@ -13,7 +13,10 @@ import { z } from "zod";
 import * as auth from "./google/auth.ts";
 import { approve, type Approver, type ClientContext, type Session, type WriteTier } from "./core/approver.ts";
 import { datamark, stripDatamark } from "./core/defenses.ts";
-import { addressOf, buildRfc2822, draftMismatch, findUserLabel, refuseSystemName, replyHeaders, type GmailLabel } from "./google/gmail.ts";
+import {
+  addressOf, buildRfc2822, draftMismatch, findUserLabel, isPlainAddress, refuseSystemName, replyHeaders, unshowable,
+  type GmailLabel,
+} from "./google/gmail.ts";
 import { extractEmailBody } from "./google/sanitize.ts";
 import {
   sanitizeCalendarEvent, sanitizeEmail,
@@ -289,12 +292,16 @@ async function ensureWritable(email: string, scope: string): Promise<void> {
 
 /**
  * Bare addresses only: what the approval shows must be what Gmail sends to.
- * Control and format characters are refused too: a right-to-left override
- * makes an address display as something it is not.
+ * Printable ASCII only, so neither a right-to-left override nor a Cyrillic
+ * "a" in "example" can make an address display as another one.
  */
 const ADDRESSES = z.string().min(3).max(2000)
-  .refine((v) => !/[\p{Cc}\p{Cf}]/u.test(v) && v.split(",").every((a) => /^[^\s<>"',;@]+@[^\s<>"',;@]+\.[^\s<>"',;@]+$/.test(a.trim())),
-    "comma-separated bare addresses, like a@example.com, without display names or the \uE000 marks from quoted text");
+  .refine((v) => v.split(",").every((a) => isPlainAddress(a.trim()) && /^[^@]+@[^@]+\.[^@]+$/.test(a.trim())),
+    "comma-separated bare addresses in plain ASCII, like a@example.com, without display names or the \uE000 marks from quoted text");
+
+/** A line the server writes, so a body cannot pass itself off as short. */
+const bodySummary = (body: string) =>
+  `Body: ${body.split("\n").length} lines, ${body.length} characters, shown in full below.`;
 
 const TEN_MINUTES = 10 * 60_000;
 
@@ -309,9 +316,13 @@ const TEN_MINUTES = 10 * 60_000;
  */
 function makeGate(server: McpServer, approver: Approver, client: ClientContext) {
   return async function gated(
-    tool: string, tier: WriteTier, email: string, description: string, signal: AbortSignal, act: () => Promise<unknown>,
+    tool: string, tier: WriteTier, email: string, description: string, requestSignal: AbortSignal, act: () => Promise<unknown>,
   ) {
     await ensureWritable(email, "gmail.modify");
+    // One signal for the client giving up and for the approval running out
+    // of time, so a prompt that can no longer approve anything is withdrawn
+    // instead of left on screen.
+    const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(TEN_MINUTES)]);
     const session: Session = {
       ...client,
       ...(client.canElicit ? {
@@ -320,7 +331,7 @@ function makeGate(server: McpServer, approver: Approver, client: ClientContext) 
           message,
           requestedSchema: {
             type: "object",
-            properties: { approve: { type: "boolean", title: "Send it", description: "Tick to approve exactly what is shown above." } },
+            properties: { approve: { type: "boolean", title: "Approve", description: "Tick to approve exactly what is shown above." } },
             required: ["approve"],
           },
         }, { timeout: TEN_MINUTES, signal }),
@@ -347,7 +358,7 @@ const MESSAGE_INPUT = {
  * cleaned values, and what is approved is these exact bytes: nothing is
  * rebuilt after the decision.
  */
-async function composeMessage(email: string, a: { to: string; subject?: string; body: string; reply_to?: string }) {
+async function composeMessage(email: string, a: { to: string; subject?: string; body: string; reply_to?: string }, opts: { send?: boolean } = {}) {
   // Threading is read off the message itself, never taken from the model:
   // see replyHeaders in src/google/gmail.ts for the drafts that taught this.
   let thread: ReturnType<typeof replyHeaders> | undefined;
@@ -367,7 +378,9 @@ async function composeMessage(email: string, a: { to: string; subject?: string; 
   // model quoting mail it read copies the datamark, and buildRfc2822 strips
   // it, so describing the raw text would show one thing and write another.
   const subject = stripDatamark(a.subject ?? thread?.subject ?? "");
-  const body = stripDatamark(a.body);
+  const body = stripDatamark(a.body).replace(/\r\n?/g, "\n");
+  const refused = unshowable(subject, body, opts);
+  if (refused) throw new Error(`${refused}, so it could not be approved as written. Rewrite it in plain text.`);
   const raw = buildRfc2822({
     from: email, to: a.to, subject, body,
     ...(thread?.inReplyTo ? { inReplyTo: thread.inReplyTo } : {}),
@@ -378,7 +391,7 @@ async function composeMessage(email: string, a: { to: string; subject?: string; 
     ...(a.reply_to ? [`In reply to message ${a.reply_to} (thread ${thread?.threadId ?? "unknown"})`] : []),
     ...(thread?.inReplyTo ? [`In-Reply-To: ${thread.inReplyTo}`] : []),
     ...(thread?.references ? [`References: ${thread.references}`] : []),
-    "", body,
+    bodySummary(body), "", body,
   ].join("\n");
   return { raw, threadId: thread?.threadId, details };
 }
@@ -461,7 +474,7 @@ function registerRed(server: McpServer, gated: Gate) {
     annotations: RED,
   }, (a, extra) => run("send_email", async () => {
     const email = await account(a.account);
-    const m = await composeMessage(email, a);
+    const m = await composeMessage(email, a, { send: true });
     const res = (await gated("send_email", "red", email, `Send this email now from ${email}.\n${m.details}`, extra.signal, () =>
       auth.gmailPost(email, "messages/send", { raw: m.raw, ...(m.threadId ? { threadId: m.threadId } : {}) }))) as { id?: string };
     return { ok: true, sent: true, message_id: res.id ?? null, thread_id: m.threadId ?? null };
@@ -480,17 +493,32 @@ function registerRed(server: McpServer, gated: Gate) {
     const subject = hdr("subject");
     const body = extractEmailBody(msg?.payload);
     // Refuses what the approval cannot show (Cc, Bcc, Reply-To, a foreign
-    // From, attachments, HTML) before anyone is asked.
-    const refused = draftMismatch(msg, to, body, email, subject);
+    // From, other headers, anything but one plain text part, a To line that
+    // does not parse cleanly) before anyone is asked.
+    const refused = draftMismatch(msg, to, body, email, subject) ?? unshowable(subject, body, { send: true });
     if (refused) throw new Error(`this draft cannot be sent from here: ${refused}. Send it from Gmail, or make a plain draft with draft_email.`);
-    const description = [`Send this draft now from ${email}.`, `From: ${email}`, `To: ${to}`, `Subject: ${subject}`, "", body].join("\n");
+    // The raw From and To lines, display names included: recipients see
+    // those names, so the human should too.
+    const description = [
+      `Send this draft now from ${email}.`, `From: ${hdr("from") || email}`, `To: ${hdr("to")}`, `Subject: ${subject}`,
+      ...(msg?.threadId ? [`Thread: ${msg.threadId}`] : []),
+      ...(hdr("in-reply-to") ? [`In-Reply-To: ${hdr("in-reply-to")}`] : []),
+      ...(hdr("references") ? [`References: ${hdr("references")}`] : []),
+      bodySummary(body), "", body,
+    ].join("\n");
     await gated("send_draft", "red", email, description, extra.signal, async () => {
       // Read again after the yes: if the draft changed while the human was
-      // looking, what they approved is no longer what would go.
+      // looking, what they approved is no longer what would go. Compared
+      // exactly here, not with draftMismatch's whitespace tolerance, and by
+      // message id, which an edit replaces.
       // ponytail: a change in the milliseconds between this read and the
       // send still goes through; closing that means sending these bytes
       // with messages/send and deleting the draft.
-      const changed = draftMismatch(await read(), to, body, email, subject);
+      const again = await read();
+      const ahdr = (n: string) => again?.payload?.headers?.find((h) => h.name.toLowerCase() === n)?.value ?? "";
+      const changed = draftMismatch(again, to, body, email, subject)
+        ?? (again?.id !== msg?.id ? "it was edited" : undefined)
+        ?? (extractEmailBody(again?.payload) !== body || ahdr("subject") !== subject || ahdr("to") !== hdr("to") ? "its text differs" : undefined);
       if (changed) throw new Error(`the draft changed after it was approved (${changed}); nothing was sent`);
       return auth.gmailPost(email, "drafts/send", { id: a.draft_id });
     });

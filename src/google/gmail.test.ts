@@ -287,3 +287,11 @@ describe("draftMismatch", () => {
     expect(draftMismatch(undefined, "ann@example.com", "Hi Ann", mailbox, "Hello")).toBe("draft not found");
   });
 });
+
+describe("buildRfc2822 encoded words", () => {
+  /** Shown as typed, decoded by the recipient into something else: so it is encoded instead. */
+  test("a subject containing =? is encoded, so it arrives as written", () => {
+    const mime = Buffer.from(buildRfc2822({ from: "a@example.com", to: "b@example.com", subject: "=?UTF-8?B?SGk=?=", body: "x" }), "base64url").toString("utf8");
+    expect(mime).toContain(`Subject: =?UTF-8?B?${Buffer.from("=?UTF-8?B?SGk=?=").toString("base64")}?=`);
+  });
+});

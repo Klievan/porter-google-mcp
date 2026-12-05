@@ -262,9 +262,18 @@ imports them from Porter, so there is one copy, not two.
    for a client that declares elicitation, and they send only on accept
    with `approve: true`. `send_email` sends the exact bytes that were
    described. `send_draft` refuses what the approval cannot show, reads the
-   draft again after the yes, and refuses to send if it changed. Not yet
-   verified: that interactive Claude Code shows the whole body in its
-   prompt (spike step). Next: the card after the spike, then calendar
+   draft again after the yes, and refuses to send if it changed. Review
+   then closed the ways a model could fake or hide part of the prompt. A
+   subject with a line break, control or invisible characters, more than
+   three blank lines in a row, and lookalike (non-ASCII) addresses are all
+   refused. The server writes a "Body: N lines" line itself. Sends are
+   capped at 20,000 characters. `send_draft` only takes a single plain text
+   part with an allowed set of headers, shows display names and threading,
+   and compares exactly after the yes. Not yet verified:
+   - that interactive Claude Code shows the whole body in its prompt (a
+     spike step);
+   - which headers Gmail puts on drafts written in its own UI, which may
+     need adding to the allowed set. Next: the card after the spike, then calendar
    writes, whose tier depends on the attendees per call.
    Originally: Approver interface in core; the `ask`
    chain (elicitation, approval card, no channel). Spike first, as a throwaway

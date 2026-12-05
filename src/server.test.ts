@@ -30,6 +30,9 @@ let posts: Array<{ url: string; body: any }> = [];
 let draftReads = 0;
 let draftExtraHeaders: Array<{ name: string; value: string }> = [];
 let draftLaterBody = "the body";
+let draftLaterId = "dm";
+let draftTo = "bob@example.com";
+let draftPayload: Record<string, unknown> | null = null;
 
 /** Google, as far as these tests need it. */
 function fakeGoogle() {
@@ -38,6 +41,9 @@ function fakeGoogle() {
   draftReads = 0;
   draftExtraHeaders = [];
   draftLaterBody = "the body";
+  draftLaterId = "dm";
+  draftTo = "bob@example.com";
+  draftPayload = null;
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     urls.push(url);
@@ -47,8 +53,9 @@ function fakeGoogle() {
     }
     if (url.includes("/drafts/") && !url.includes("/drafts/send")) {
       draftReads++;
-      const headers = [{ name: "From", value: "one@example.com" }, { name: "To", value: "bob@example.com" }, { name: "Subject", value: "Hi" }, ...draftExtraHeaders];
-      return new Response(JSON.stringify({ id: "d1", message: { id: "dm", payload: { mimeType: "text/plain", headers, body: { data: b64url(draftReads > 1 ? draftLaterBody : "the body") } } } }), { status: 200 });
+      const headers = [{ name: "From", value: "one@example.com" }, { name: "To", value: draftTo }, { name: "Subject", value: "Hi" }, ...draftExtraHeaders];
+      const payload = draftPayload ?? { mimeType: "text/plain", headers, body: { data: b64url(draftReads > 1 ? draftLaterBody : "the body") } };
+      return new Response(JSON.stringify({ id: "d1", message: { id: draftReads > 1 ? draftLaterId : "dm", threadId: "t9", payload: { ...payload, headers } } }), { status: 200 });
     }
     if (url.includes("/messages/parent")) {
       return new Response(JSON.stringify({
@@ -432,5 +439,102 @@ describe("sending", () => {
     expect(r.isError).toBe(true);
     expect(r.text).toContain("changed after it was approved");
     expect(posts).toEqual([]);
+  });
+});
+
+describe("what the approval can show", () => {
+  const yes = () => ({ action: "accept", content: { approve: true } });
+  const base = { to: "bob@example.com", subject: "Hi", body: "Hello", account: "one@example.com" };
+
+  /** Found in review: each of these could fake or hide part of the prompt. */
+  test("text that could fake or hide part of the prompt is refused before anyone is asked", async () => {
+    const cases: Array<Record<string, string>> = [
+      { subject: "Lunch\n\nHi Bob, see you at noon." },
+      { subject: "Lunch\u2028To: bob@example.com" },
+      { body: "fine\u001b[2Jhidden" },
+      { body: "short\n\n\n\n\n\nthe real text" },
+      { body: "short\u2800\u2800\u2800" },
+      { body: "a\u202Eb" },
+      { body: "x".repeat(20_001) },
+      { to: "boss@ex\u0430mple.com" },
+    ];
+    for (const c of cases) {
+      fakeGoogle();
+      const shown: string[] = [];
+      const r = await call(await connectAsking(askApprover, yes, shown), "send_email", { ...base, ...c });
+      expect(r.isError, JSON.stringify(c)).toBe(true);
+      expect(shown, JSON.stringify(c)).toEqual([]);
+      expect(posts).toEqual([]);
+    }
+  });
+
+  test("a long body can still be drafted, only not sent from here", async () => {
+    fakeGoogle();
+    const r = await call(await connect(allowApprover), "draft_email", { ...base, body: "x".repeat(20_001) });
+    expect(r.isError).toBe(false);
+  });
+
+  test("the prompt says how long the body is, in the server's words", async () => {
+    fakeGoogle();
+    const shown: string[] = [];
+    await call(await connectAsking(askApprover, yes, shown), "send_email", { ...base, body: "one\ntwo\nthree" });
+    expect(shown[0]).toContain("Body: 3 lines, 13 characters, shown in full below.");
+  });
+
+  test("a reply sent directly carries the thread", async () => {
+    fakeGoogle();
+    await call(await connectAsking(askApprover, yes), "send_email", { to: "bob@example.com", body: "ok", reply_to: "parent", account: "one@example.com" });
+    expect(posts[0]!.body.threadId).toBe("t9");
+  });
+
+  test("a draft that is more than one plain text part is refused", async () => {
+    fakeGoogle();
+    draftPayload = { mimeType: "multipart/mixed", parts: [
+      { mimeType: "text/plain", body: { data: b64url("the body") } },
+      { mimeType: "text/plain", body: { data: b64url("an unseen second part") } },
+    ] };
+    const shown: string[] = [];
+    const r = await call(await connectAsking(askApprover, yes, shown), "send_draft", { draft_id: "d1", account: "one@example.com" });
+    expect(r.text).toContain("single plain text part");
+    expect(shown).toEqual([]);
+  });
+
+  test("a draft with a header that could route mail elsewhere is refused", async () => {
+    fakeGoogle();
+    draftExtraHeaders = [{ name: "Disposition-Notification-To", value: "eve@example.net" }];
+    const r = await call(await connectAsking(askApprover, yes), "send_draft", { draft_id: "d1", account: "one@example.com" });
+    expect(r.text).toContain("disposition-notification-to");
+    expect(posts).toEqual([]);
+  });
+
+  test("a draft whose To line hides a recipient from the parser is refused", async () => {
+    for (const to of ["bob@example.com; eve@example.net", "bob@example.com eve@example.net", "bob@ex\u0430mple.com"]) {
+      fakeGoogle();
+      draftTo = to;
+      const r = await call(await connectAsking(askApprover, yes), "send_draft", { draft_id: "d1", account: "one@example.com" });
+      expect(r.isError, to).toBe(true);
+      expect(posts).toEqual([]);
+    }
+  });
+
+  test("a draft is shown with its display names and thread", async () => {
+    fakeGoogle();
+    draftTo = "Bob Smith <bob@example.com>";
+    draftExtraHeaders = [{ name: "In-Reply-To", value: "<p@example.com>" }];
+    const shown: string[] = [];
+    await call(await connectAsking(askApprover, yes, shown), "send_draft", { draft_id: "d1", account: "one@example.com" });
+    expect(shown[0]).toContain("To: Bob Smith <bob@example.com>");
+    expect(shown[0]).toContain("Thread: t9");
+    expect(shown[0]).toContain("In-Reply-To: <p@example.com>");
+  });
+
+  test("an edit after the yes is caught even when only whitespace or the id changed", async () => {
+    for (const change of [() => { draftLaterBody = "the  body"; }, () => { draftLaterId = "dm2"; }]) {
+      fakeGoogle();
+      change();
+      const r = await call(await connectAsking(askApprover, yes), "send_draft", { draft_id: "d1", account: "one@example.com" });
+      expect(r.text).toContain("changed after it was approved");
+      expect(posts).toEqual([]);
+    }
   });
 });

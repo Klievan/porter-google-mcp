@@ -38,6 +38,53 @@ export function addressOf(from: string): string {
   return bare ? bare[0].toLowerCase() : "";
 }
 
+// ─── What an approval can show ──────────────────────────────────────────────
+/**
+ * Why this subject and body cannot be shown honestly in an approval, or
+ * undefined when they can. The model writes both, and the human reads them
+ * in a prompt that also lists the recipients, so text that can fake or hide
+ * part of that prompt is refused rather than cleaned (cleaning would send
+ * something other than what was written):
+ *
+ * - a line break in the subject starts what looks like the body, or a
+ *   second To: line;
+ * - control characters (ESC sequences in a terminal client can move the
+ *   cursor and overwrite the To: line), direction overrides and invisible
+ *   characters;
+ * - characters that render as blank, and runs of blank lines, which push
+ *   the real text below what the prompt shows.
+ *
+ * Found in review. Sends are also capped in length until the spike confirms
+ * that clients show a long body whole (docs/plan.md, step 3).
+ */
+export const MAX_SEND_BODY_CHARS = 20_000;
+const BLANK_LOOKING = /[\u115F\u1160\u2800\u3164\uFFA0]/;
+// Format characters, except the zero-width joiner that emoji sequences use.
+const FORMAT = /(?!\u200D)\p{Cf}/u;
+
+export function unshowable(subject: string, body: string, opts: { send?: boolean } = {}): string | undefined {
+  if (/[\p{Cc}\u2028\u2029]/u.test(subject) || FORMAT.test(subject) || BLANK_LOOKING.test(subject)) {
+    return "the subject has a line break, a control character or an invisible character";
+  }
+  const b = body.replace(/\r\n/g, "\n");
+  if (/[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u2028\u2029]/.test(b)) return "the body has control characters (other than line breaks and tabs)";
+  if (FORMAT.test(b) || BLANK_LOOKING.test(b)) return "the body has invisible or direction-changing characters";
+  if (/\n(?:[ \t]*\n){4,}/.test(b)) return "the body has more than three blank lines in a row";
+  if (opts.send && b.length > MAX_SEND_BODY_CHARS) return `the body is longer than ${MAX_SEND_BODY_CHARS} characters`;
+  return undefined;
+}
+
+/** Printable ASCII and nothing else: no lookalike letters from other scripts. */
+export const isPlainAddress = (a: string) => /^[\x21-\x7E]+@[\x21-\x7E]+$/.test(a) && !/[<>"',;()]/.test(a);
+
+// Headers a draft may carry. Anything else (Disposition-Notification-To,
+// Mail-Followup-To, Sender and so on) can send mail or redirect replies to
+// someone the approval never named. X- headers do neither.
+const DRAFT_HEADERS = new Set([
+  "from", "to", "subject", "date", "message-id", "mime-version", "content-type",
+  "content-transfer-encoding", "in-reply-to", "references",
+]);
+
 // ─── The draft the approval shows ───────────────────────────────────────────
 
 const squash = (s: string) => s.replace(/\s+/g, " ").trim();
@@ -67,9 +114,27 @@ export function draftMismatch(
   msg: GmailMessageFull | undefined, to: string, body: string, mailbox: string, subject: string,
 ): string | undefined {
   if (!msg) return "draft not found";
+  const headers = msg.payload?.headers ?? [];
   const hdr = (n: string) => (msg.payload?.headers ?? [])
     .filter((h) => h.name.toLowerCase() === n).map((h) => h.value).join(",");
   if (/[<>"]/.test(to)) return "pass recipients as bare addresses, without display names";
+  // One plain text part and nothing else, as draft_email builds it. A second
+  // text part, an AMP or calendar part, or a body held as an attachment
+  // would go out without being shown. Found in review.
+  const p = msg.payload;
+  if ((p?.mimeType ?? "").toLowerCase() !== "text/plain" || p?.parts?.length || p?.body?.attachmentId) {
+    if (extractAttachments(msg.payload).length) return "the draft has an attachment, which the approval would not show";
+    if (hasHtml(msg.payload)) return "the draft has an HTML part, which the approval would not show";
+    return "the draft is not a single plain text part, so the approval could not show all of it";
+  }
+  const charset = /charset="?([^";\s]+)/i.exec(hdr("content-type"))?.[1]?.toLowerCase();
+  if (charset && charset !== "utf-8" && charset !== "us-ascii") return `the draft is in ${charset}, which the approval may not show faithfully`;
+  const rawTo = hdr("to");
+  // Recipients the parser below would miss: "a@x.example; b@y.example" or
+  // two addresses with only a space between them.
+  const parsed = rawTo.split(",").map((a) => addressOf(a)).filter(Boolean);
+  if (/;/.test(rawTo) || (rawTo.match(/@/g) ?? []).length !== parsed.length) return "the draft's To line could not be read as a plain list of addresses";
+  if (!parsed.every(isPlainAddress)) return "a recipient has characters outside plain ASCII, which can imitate another address";
   const want = to.split(",").map((a) => addressOf(a)).filter(Boolean).sort().join(",");
   const have = hdr("to").split(",").map((a) => addressOf(a)).filter(Boolean).sort().join(",");
   if (!want || want !== have) return `recipient is ${have || "empty"}, not ${want || "empty"}`;
@@ -81,8 +146,8 @@ export function draftMismatch(
   }
   const from = addressOf(hdr("from"));
   if (from && from !== mailbox.toLowerCase()) return `the draft is from ${from}, not this mailbox`;
-  if (extractAttachments(msg.payload).length) return "the draft has an attachment, which the approval would not show";
-  if (hasHtml(msg.payload)) return "the draft has an HTML part, which the approval would not show";
+  const extra = headers.map((h) => h.name.toLowerCase()).filter((n) => !DRAFT_HEADERS.has(n) && !n.startsWith("x-"));
+  if (extra.length) return `the draft sets ${[...new Set(extra)].join(", ")}, which the approval would not show`;
   // Compared without the datamark, the way buildRfc2822 writes them.
   body = stripDatamark(body);
   subject = stripDatamark(subject);
@@ -264,7 +329,9 @@ export function buildRfc2822(raw: Rfc2822): string {
   }
   // Non-ASCII subjects have to be encoded or Gmail mangles them, and a
   // mangled subject no longer matches its thread's.
-  const subject = /^[\x20-\x7E]*$/.test(p.subject)
+  // "=?" too: a subject written as an encoded word would be shown as typed
+  // and decoded into something else by the recipient's client.
+  const subject = /^[\x20-\x7E]*$/.test(p.subject) && !p.subject.includes("=?")
     ? p.subject
     : `=?UTF-8?B?${Buffer.from(p.subject, "utf8").toString("base64")}?=`;
 
