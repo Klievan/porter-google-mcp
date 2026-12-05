@@ -457,6 +457,10 @@ describe("what the approval can show", () => {
       { body: "a\u202Eb" },
       { body: "x".repeat(20_001) },
       { to: "boss@ex\u0430mple.com" },
+      { body: "short\n\u00A0\n\u3000\n\u200D\n \nthe real text" },
+      { body: "short\u034F\uFE0F hidden" },
+      { body: "short" + " ".repeat(41) + "the real text" },
+      { subject: "Hi" + " ".repeat(41) + "x" },
     ];
     for (const c of cases) {
       fakeGoogle();
@@ -515,6 +519,40 @@ describe("what the approval can show", () => {
       expect(r.isError, to).toBe(true);
       expect(posts).toEqual([]);
     }
+  });
+
+  /** Found in review: these lines were shown as they came. */
+  test("a draft whose shown headers carry control or invisible characters is refused", async () => {
+    for (const [name, value] of [["To", "\"\u001b[8m\" <bob@example.com>"], ["References", "<a@example.com>\u001b[1A\u001b[2K"], ["From", "one\u202E <one@example.com>"]]) {
+      fakeGoogle();
+      if (name === "To") draftTo = value!;
+      else draftExtraHeaders = [{ name: name!, value: value! }];
+      const shown: string[] = [];
+      const r = await call(await connectAsking(askApprover, yes, shown), "send_draft", { draft_id: "d1", account: "one@example.com" });
+      expect(r.isError, name).toBe(true);
+      expect(shown, name).toEqual([]);
+    }
+  });
+
+  test("a draft with two References, or a body held as an attachment, or another charset is refused", async () => {
+    const variants: Array<() => void> = [
+      () => { draftExtraHeaders = [{ name: "References", value: "<a@example.com>" }, { name: "References", value: "<b@example.com>" }]; },
+      () => { draftPayload = { mimeType: "text/plain", body: { attachmentId: "att", size: 10 } }; },
+      () => { draftExtraHeaders = [{ name: "Content-Type", value: "text/plain; charset=iso-2022-jp" }]; },
+    ];
+    for (const v of variants) {
+      fakeGoogle();
+      v();
+      const r = await call(await connectAsking(askApprover, yes), "send_draft", { draft_id: "d1", account: "one@example.com" });
+      expect(r.isError).toBe(true);
+      expect(posts).toEqual([]);
+    }
+  });
+
+  test("an X- header is allowed", async () => {
+    fakeGoogle();
+    draftExtraHeaders = [{ name: "X-Mailer", value: "something" }];
+    expect((await call(await connectAsking(askApprover, yes), "send_draft", { draft_id: "d1", account: "one@example.com" })).isError).toBe(false);
   });
 
   test("a draft is shown with its display names and thread", async () => {

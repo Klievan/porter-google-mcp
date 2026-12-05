@@ -58,18 +58,31 @@ export function addressOf(from: string): string {
  * that clients show a long body whole (docs/plan.md, step 3).
  */
 export const MAX_SEND_BODY_CHARS = 20_000;
-const BLANK_LOOKING = /[\u115F\u1160\u2800\u3164\uFFA0]/;
-// Format characters, except the zero-width joiner that emoji sequences use.
-const FORMAT = /(?!\u200D)\p{Cf}/u;
+// Characters that draw nothing: format characters, variation selectors,
+// fillers and the like (Default_Ignorable_Code_Point), plus the braille
+// blank, which draws an empty cell. The zero-width joiner is spared because
+// emoji sequences need it; the blank-line rule counts it as blank instead.
+const INVISIBLE = /(?!\u200D)[\p{Default_Ignorable_Code_Point}\p{Cf}\u2800]/u;
+// A run of spaces long enough to wrap into empty screen rows.
+const LONG_SPACE = /[^\S\n]{41,}/;
+
+/**
+ * One line of an approval, such as a header the description shows: nothing
+ * that breaks, hides or overwrites a line. Found in review: the draft's own
+ * From, To and References were shown unchecked.
+ */
+export function unshowableLine(text: string): boolean {
+  return /[\p{Cc}\u2028\u2029]/u.test(text) || INVISIBLE.test(text) || LONG_SPACE.test(text);
+}
 
 export function unshowable(subject: string, body: string, opts: { send?: boolean } = {}): string | undefined {
-  if (/[\p{Cc}\u2028\u2029]/u.test(subject) || FORMAT.test(subject) || BLANK_LOOKING.test(subject)) {
-    return "the subject has a line break, a control character or an invisible character";
-  }
+  if (unshowableLine(subject)) return "the subject has a line break, a control or invisible character, or a long run of spaces";
   const b = body.replace(/\r\n/g, "\n");
   if (/[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u2028\u2029]/.test(b)) return "the body has control characters (other than line breaks and tabs)";
-  if (FORMAT.test(b) || BLANK_LOOKING.test(b)) return "the body has invisible or direction-changing characters";
-  if (/\n(?:[ \t]*\n){4,}/.test(b)) return "the body has more than three blank lines in a row";
+  if (INVISIBLE.test(b)) return "the body has invisible or direction-changing characters";
+  // Blank means any whitespace, Unicode spaces included, or a lone joiner.
+  if (/\n(?:(?:[^\S\n]|\u200D)*\n){4,}/.test(b)) return "the body has more than three blank lines in a row";
+  if (LONG_SPACE.test(b)) return "the body has a run of more than 40 spaces";
   if (opts.send && b.length > MAX_SEND_BODY_CHARS) return `the body is longer than ${MAX_SEND_BODY_CHARS} characters`;
   return undefined;
 }
@@ -146,8 +159,14 @@ export function draftMismatch(
   }
   const from = addressOf(hdr("from"));
   if (from && from !== mailbox.toLowerCase()) return `the draft is from ${from}, not this mailbox`;
-  const extra = headers.map((h) => h.name.toLowerCase()).filter((n) => !DRAFT_HEADERS.has(n) && !n.startsWith("x-"));
+  const names = headers.map((h) => h.name.toLowerCase());
+  const extra = names.filter((n) => !DRAFT_HEADERS.has(n) && !n.startsWith("x-"));
   if (extra.length) return `the draft sets ${[...new Set(extra)].join(", ")}, which the approval would not show`;
+  // The approval shows one of each; a second would go out unseen.
+  const twice = ["to", "subject", "in-reply-to", "references"].find((n) => names.filter((x) => x === n).length > 1);
+  if (twice) return `the draft has more than one ${twice} header`;
+  const shownHeader = headers.find((h) => ["from", "to", "subject", "in-reply-to", "references"].includes(h.name.toLowerCase()) && unshowableLine(h.value));
+  if (shownHeader) return `the draft's ${shownHeader.name} line has control, invisible or padding characters`;
   // Compared without the datamark, the way buildRfc2822 writes them.
   body = stripDatamark(body);
   subject = stripDatamark(subject);

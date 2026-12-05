@@ -518,7 +518,9 @@ function registerRed(server: McpServer, gated: Gate) {
       const ahdr = (n: string) => again?.payload?.headers?.find((h) => h.name.toLowerCase() === n)?.value ?? "";
       const changed = draftMismatch(again, to, body, email, subject)
         ?? (again?.id !== msg?.id ? "it was edited" : undefined)
-        ?? (extractEmailBody(again?.payload) !== body || ahdr("subject") !== subject || ahdr("to") !== hdr("to") ? "its text differs" : undefined);
+        ?? (extractEmailBody(again?.payload) !== body
+          || ["subject", "to", "from", "in-reply-to", "references"].some((n) => ahdr(n) !== hdr(n))
+          || again?.threadId !== msg?.threadId ? "its text differs" : undefined);
       if (changed) throw new Error(`the draft changed after it was approved (${changed}); nothing was sent`);
       return auth.gmailPost(email, "drafts/send", { id: a.draft_id });
     });
