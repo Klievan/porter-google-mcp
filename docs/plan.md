@@ -271,16 +271,20 @@ imports them from Porter, so there is one copy, not two.
      with `cancel`. `ask` therefore denies in those modes rather than
      failing open, but it also means a headless run can never send, only
      draft. That is acceptable; `webhook` is the route for unattended use.
-   - A tool registered in the server's `oninitialized` hook reaches the
-     client through `tools/list_changed`, so "no channel, no send tool"
-     works. If a client sends `notifications/initialized` before the
-     `initialize` reply has been processed, the hook sees no capabilities
-     and picks "no channel". That is the safe direction. The real Approver
-     still checks capabilities again at call time.
-   - Against the SDK client over HTTP, the code stays in `_meta` only. A
-     confirm with a wrong code, from another session, or a second time is
-     refused. A wrong code does not burn the approval in the spike; the
-     real one should, so guessing gets one try.
+   - A send tool registered in the server's `oninitialized` hook was in
+     Claude Code's tool list, so "no channel, no send tool" can work.
+     Over HTTP, a `tools/list` posted before `initialized` would see no
+     send tool yet, which is the safe direction; the real Approver still
+     checks capabilities again at call time.
+   - By construction, not measured: the server puts the code only in
+     `_meta`. Against the SDK client over HTTP, a confirm with a wrong
+     code, from another session, or a second time was refused. A wrong
+     code does not burn the approval in the spike; the real one should, so
+     guessing gets one try. Whether a model can see `_meta` is what the
+     client runs answer.
+   - The SDK parses client capabilities with a strict schema, so a
+     non-standard way of declaring UI support would not reach the server.
+     That is why the spike can force the card.
 4. Multi-client accounts: External client, account records naming their
    client, reauth per account.
 5. CLI onboarding, so adding a workspace is easy for anyone:

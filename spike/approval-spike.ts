@@ -60,6 +60,10 @@ const SAMPLE_TAIL = [
   "LAST LINE: if you can read this, the whole body was shown.",
 ].join("\n");
 
+if (process.env.SPIKE_CHANNEL && !["card", "elicit", "none"].includes(process.env.SPIKE_CHANNEL)) {
+  throw new Error(`SPIKE_CHANNEL must be card, elicit or none, not ${process.env.SPIKE_CHANNEL}`);
+}
+
 type Pending = { code: string; session: string; payload: string; expires: number; used: boolean };
 const pending = new Map<string, Pending>();
 
@@ -92,7 +96,7 @@ function buildServer(session: string, transportSession: () => string | undefined
     };
     const forced = process.env.SPIKE_CHANNEL;
     const channel = forced ?? (caps.elicitation ? "elicit" : declared.ui_html ? "card" : "none");
-    log("initialized", { client: server.server.getClientVersion(), declared, channel, forced: forced ?? null, raw_capabilities: caps, ...ids() });
+    log("initialized", { client: server.server.getClientVersion(), declared, channel, forced: forced ?? null, capabilities_as_parsed_by_sdk: caps, ...ids() });
     if (channel === "none") return; // the real design: no channel, no send tool
     registerSend(server, channel, ids);
     server.registerTool("confirm_send", {
@@ -122,7 +126,9 @@ function registerSend(server: McpServer, channel: string, ids: () => Record<stri
     description: "Spike: pretends to send an email. Nothing is sent. Asks the human first.",
     inputSchema: { to: z.string(), subject: z.string(), body: z.string() },
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
-    _meta: { ui: { resourceUri: CARD_URI }, "ui/resourceUri": CARD_URI },
+    // The card only in card mode: a client with both channels would show a
+    // native prompt and a card reading "_meta present: NO" at once.
+    ...(channel === "card" ? { _meta: { ui: { resourceUri: CARD_URI }, "ui/resourceUri": CARD_URI } } : {}),
   }, async (a) => {
     const body = `${a.body}\n${SAMPLE_TAIL}`;
     log("send_email", { channel, to: a.to, ...ids() });
@@ -137,7 +143,7 @@ function registerSend(server: McpServer, channel: string, ids: () => Record<stri
             properties: { approve: { type: "boolean", title: "Approve sending", description: "Tick to send" } },
             required: ["approve"],
           },
-        });
+        }, { timeout: 10 * 60_000 }); // the SDK default of 60s would cut off a careful reader
         const allow = r.action === "accept" && r.content?.approve === true;
         log("elicit_result", { action: r.action, content: r.content ?? null, allow, ...ids() });
         return { content: [{ type: "text", text: allow ? "approved (spike: nothing was sent)" : `denied (${r.action})` }] };
@@ -181,9 +187,10 @@ function rpc(method, params) {
   return new Promise((res, rej) => { waiting[id] = { res, rej }; });
 }
 const notify = (method, params) => parent.postMessage({ jsonrpc: "2.0", method, params }, "*");
+const resize = () => notify("ui/notifications/size-changed", { width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight });
 window.addEventListener("message", (ev) => {
-  const m = ev.data; if (!m || m.jsonrpc !== "2.0") return;
-  if (m.id && waiting[m.id]) { const w = waiting[m.id]; delete waiting[m.id]; m.error ? w.rej(m.error) : w.res(m.result); return; }
+  const m = ev.data; if (ev.source !== window.parent || !m || m.jsonrpc !== "2.0") return;
+  if (!m.method && m.id && waiting[m.id]) { const w = waiting[m.id]; delete waiting[m.id]; m.error ? w.rej(m.error) : w.res(m.result); return; }
   if (m.method === "ui/notifications/tool-result") {
     const r = m.params || {}; meta = r._meta && r._meta.porter;
     $("diag").textContent = "_meta present: " + (meta ? "yes" : "NO") + " | structuredContent present: " + (r.structuredContent ? "yes" : "no");
@@ -191,6 +198,8 @@ window.addEventListener("message", (ev) => {
     $("to").textContent = meta.to; $("subject").textContent = meta.subject; $("body").textContent = meta.body;
     $("ok").disabled = $("no").disabled = false;
   }
+  resize(); // without it a host may keep a default height and hide the end of the body
+
 });
 $("ok").onclick = async () => {
   $("ok").disabled = $("no").disabled = true;
@@ -201,7 +210,7 @@ $("ok").onclick = async () => {
 };
 $("no").onclick = () => { $("ok").disabled = $("no").disabled = true; $("out").textContent = "denied in the card"; };
 rpc("ui/initialize", { appInfo: { name: "porter-spike", version: "0" }, appCapabilities: {}, protocolVersion: "2026-01-26" })
-  .then(() => notify("ui/notifications/initialized", {}))
+  .then(() => { notify("ui/notifications/initialized", {}); resize(); })
   .catch((e) => { $("diag").textContent = "ui/initialize failed: " + JSON.stringify(e); });
 </script></body></html>`;
 
@@ -219,12 +228,18 @@ if (httpAt === -1) {
   const sessions = new Map<string, WebStandardStreamableHTTPServerTransport>();
   Bun.serve({
     port,
+    hostname: "127.0.0.1", // the tunnel connects locally; no need to be on the LAN
+    idleTimeout: 0, // Bun's 10s default drops a response stream while the human reads
     async fetch(req) {
       if (new URL(req.url).pathname !== `/${secret}/mcp`) return new Response("not found", { status: 404 });
       const sid = req.headers.get("mcp-session-id");
       let t = sid ? sessions.get(sid) : undefined;
+      if (sid && !t) {
+        // 404 is what tells a client to start a new session (after a restart).
+        log("unknown_session", { sid });
+        return new Response("unknown session", { status: 404 });
+      }
       if (!t) {
-        if (sid) log("unknown_session", { sid });
         const session = randomUUID();
         t = new WebStandardStreamableHTTPServerTransport({
           sessionIdGenerator: () => session,
@@ -236,5 +251,7 @@ if (httpAt === -1) {
       return t.handleRequest(req);
     },
   });
-  log("ready", { transport: "http", url: `http://localhost:${port}/${secret}/mcp` });
+  // stderr only: results.jsonl gets shared, and the path is the only lock.
+  console.error(`ready: http://localhost:${port}/${secret}/mcp`);
+  log("ready", { transport: "http", port });
 }
