@@ -8,7 +8,12 @@
 // ─── Datamarking ────────────────────────────────────────────────────────────
 // Insert U+E000 between words in untrusted text. This private-use Unicode
 // character acts as a "spotlight" that helps the LLM distinguish data from
-// instructions. Drops injection success from ~50% to ~2%.
+// instructions. The paper that introduced it (Hines et al., 2024) measured
+// attack success falling from about 50% to under 3% on fixed attacks. Later
+// work with adaptive attacks gets through spotlighting and every other
+// prompt-level defence, so this is a cheap first layer that blunts casual
+// injections, never the thing that keeps mail from leaving. That is the
+// Approver's job: the human sees the exact message and says yes.
 
 const DATAMARK = "\uE000";
 

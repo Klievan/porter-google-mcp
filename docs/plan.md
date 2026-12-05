@@ -6,8 +6,9 @@ argument lives; issues and code comments link here instead of restating it.
 ## Why this exists
 
 Porter's Google layer comes from a personal assistant's own Gmail and
-Calendar server, which has three things the public servers lack together: per-call account selection, sanitising and datamarking of untrusted
-text, and a tiered approval gate. It lacks Drive, Docs, Office attachments and
+Calendar server, which has three things the public servers lack
+together: per-call account selection, sanitising and datamarking of
+untrusted text, and a tiered approval gate. It lacks Drive, Docs, Office attachments and
 outgoing attachments, and it only serves that one assistant.
 
 The survey (December 2026) found no public server with all four of: several
@@ -171,6 +172,17 @@ an attachment, or HTML with a link, because the original approval could not show
 them. Each refusal is lifted only once the approval shown to the human
 displays that field (the card above does for Cc, Bcc and Reply-To;
 attachments come with step 8), never before.
+
+### Datamarking is a layer, not the guarantee
+
+Untrusted text is datamarked (spotlighting, Hines et al. 2024) and scanned
+for injection phrasing before a model sees it. Both are cheap and cut
+casual attacks, but adaptive attacks get past spotlighting and every other
+prompt-level defence published so far, and vendors say the same of their
+own classifiers. So Porter never markets injection detection as
+protection, and nothing depends on it: the guarantee is that red actions
+need the human's yes on the exact payload. Outgoing mail has the marker
+stripped (`buildRfc2822`), since a model quoting what it read copies it.
 
 ### Accounts and tokens
 

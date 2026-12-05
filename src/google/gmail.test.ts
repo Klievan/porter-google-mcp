@@ -127,6 +127,18 @@ describe("buildRfc2822", () => {
     expect(mime).not.toContain("Subject: Café plans");
   });
 
+  /**
+   * A model replying to mail it read can copy the datamark into what it
+   * writes. The recipient must never get it.
+   */
+  test("the datamark is stripped from everything that goes out", () => {
+    const m = "\uE000";
+    const mime = decode(buildRfc2822({ ...base, subject: `Re: the ${m} plan`, body: `you wrote: see ${m} you` }));
+    expect(mime).not.toContain(m);
+    expect(mime).toContain("Subject: Re: the plan\r\n");
+    expect(mime).toContain("you wrote: see you");
+  });
+
   /** A line break in an address would start a header the approval never showed. */
   test("a line break in any address field is refused", () => {
     expect(() => buildRfc2822({ ...base, subject: "x", to: "ann@example.com\r\nBcc: spy@example.net" }))
@@ -244,6 +256,11 @@ describe("draftMismatch", () => {
     expect(check([["Cc", ""], ["Cc", "spy@example.net"]])).toContain("Cc or Bcc");
     expect(check([["Reply-To", ""], ["Reply-To", "spy@example.net"]])).toContain("Reply-To");
     expect(check([["From", "spy@example.net"]])).toContain("more than one From");
+  });
+
+  test("an approval that quoted datamarked text still matches the draft built from it", () => {
+    const m = "\uE000";
+    expect(draftMismatch(draft({}), "ann@example.com", `Hi ${m} Ann`, mailbox, "Hello")).toBeUndefined();
   });
 
   test("a changed subject or body is a mismatch", () => {

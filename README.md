@@ -41,7 +41,9 @@ on their own say-so.
   files, with the approval showing exactly what is attached.
 - **Drive and Docs, read-only.** Search Drive, read Docs and Sheets as text.
 - **Untrusted text stays marked as untrusted.** Mail bodies and attachments
-  are sanitised and datamarked before a model sees them.
+  are sanitised and datamarked before a model sees them. That blunts casual
+  prompt injection, and no prompt-level defence stops a determined one,
+  which is why nothing leaves without your yes.
 - **Runs where you need it.** stdio for Claude Desktop and Claude Code,
   streamable HTTP with OAuth 2.1 for claude.ai custom connectors.
 

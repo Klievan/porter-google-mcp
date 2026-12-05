@@ -6,6 +6,7 @@
 // The tools that use them come next; these live apart so the tests need no server and no Google.
 
 import { Buffer } from "node:buffer";
+import { stripDatamark } from "../core/defenses.ts";
 import { extractAttachments, extractEmailBody, type GmailMessageFull } from "./sanitize.ts";
 
 const toBase64Url = (s: string) =>
@@ -82,6 +83,9 @@ export function draftMismatch(
   if (from && from !== mailbox.toLowerCase()) return `the draft is from ${from}, not this mailbox`;
   if (extractAttachments(msg.payload).length) return "the draft has an attachment, which the approval would not show";
   if (hasHtml(msg.payload)) return "the draft has an HTML part, which the approval would not show";
+  // Compared without the datamark, the way buildRfc2822 writes them.
+  body = stripDatamark(body);
+  subject = stripDatamark(subject);
   if (squash(hdr("subject")) !== squash(subject)) return "subject differs from the draft";
   if (squash(extractEmailBody(msg.payload)) !== squash(body)) return "body differs from the draft";
   return undefined;
@@ -241,7 +245,20 @@ export type Rfc2822 = {
  * approval never showed. Refused here, where every message is built. (The
  * subject is safe: anything outside printable ASCII is encoded.)
  */
-export function buildRfc2822(p: Rfc2822): string {
+function cleanFields(p: Rfc2822): Rfc2822 {
+  const out = { ...p };
+  for (const k of Object.keys(out) as Array<keyof Rfc2822>) {
+    const v = out[k];
+    if (typeof v === "string" && v.includes("\uE000")) (out as Record<string, string>)[k] = stripDatamark(v);
+  }
+  return out;
+}
+
+export function buildRfc2822(raw: Rfc2822): string {
+  // A model that quotes mail it read copies the U+E000 datamark with it. The
+  // mark is for the model, not the recipient, and it is invisible in most
+  // clients, so it would reach the other side as junk nobody approved.
+  const p = cleanFields(raw);
   const fields = [
     ["from", p.from], ["to", p.to], ["cc", p.cc ?? ""],
     ["inReplyTo", p.inReplyTo ?? ""], ["references", p.references ?? ""],
