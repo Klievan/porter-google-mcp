@@ -3,7 +3,7 @@
  * faked: no test reaches Google. Accounts and credentials live in a temp dir
  * and are synthetic.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +13,10 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 const dir = mkdtempSync(join(tmpdir(), "porter-server-"));
 process.env.PORTER_CREDENTIALS_DIR = join(dir, "credentials");
 process.env.PORTER_ACCOUNTS_FILE = join(dir, "accounts.json");
+const env = () => {
+  process.env.PORTER_CREDENTIALS_DIR = join(dir, "credentials");
+  process.env.PORTER_ACCOUNTS_FILE = join(dir, "accounts.json");
+};
 const auth = await import("./google/auth.ts");
 const { buildServer } = await import("./server.ts");
 
@@ -30,6 +34,10 @@ function fakeGoogle() {
     if (url.startsWith("https://oauth2.googleapis.com/token")) return json({ access_token: "t", expires_in: 3600 });
     if (url.includes("/labels")) return json({ labels: [{ id: "Label_1", name: "Projects/Alpha", type: "user" }, { id: "INBOX", name: "INBOX", type: "system" }] });
     if (url.includes("/messages?")) return json({ messages: [{ id: "m1" }] });
+    if (url.includes("/users/me/calendarList")) {
+      return json({ items: [{ id: "team@group.calendar.example", summary: "Shared by someone else", primary: false }] });
+    }
+    if (url.includes("/messages/boom")) return new Response("backend error", { status: 500 });
     if (url.includes("/messages/m1")) {
       return json({
         id: "m1", threadId: "t1", labelIds: ["INBOX", "Label_1"],
@@ -57,15 +65,20 @@ const call = async (client: Client, name: string, args: Record<string, unknown> 
 };
 
 beforeAll(async () => {
+  env(); // auth.ts reads these per call; another test file may have changed them
   for (const email of ["one@example.com", "two@example.org"]) {
     await auth.saveCredentials({ email, clientId: "c", clientSecret: "s", refreshToken: "r", scopes: [] });
   }
 });
+beforeEach(env);
 afterEach(() => { globalThis.fetch = realFetch; });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("buildServer", () => {
-  /** One SDK server per session: a shared instance gives the second client no tools. */
+  /**
+   * One SDK server per session. With a shared instance the second connect()
+   * throws "Already connected to a transport", so this fails on a singleton.
+   */
   test("two sessions each see every tool, and every tool is read-only", async () => {
     const [c1, c2] = await Promise.all([connect(), connect()]);
     const [t1, t2] = await Promise.all([c1.listTools(), c2.listTools()]);
@@ -98,6 +111,7 @@ describe("accounts", () => {
     const r = await call(await connect(), "list_labels", { account: "three@example.net" });
     expect(r.isError).toBe(true);
     expect(r.text).toContain("not connected");
+    expect(urls).toEqual([]);
   });
 });
 
@@ -112,6 +126,18 @@ describe("ids", () => {
     }
     expect(urls).toEqual([]);
   });
+
+  /** Found in review: encodeURIComponent leaves "..", and new URL() resolves it. */
+  test("a calendar id of . or .. is refused", async () => {
+    fakeGoogle();
+    const client = await connect();
+    for (const calendar_id of [".", ".."]) {
+      const range = { time_min: "2026-01-01T00:00:00Z", time_max: "2026-01-02T00:00:00Z" };
+      expect((await call(client, "list_events", { ...range, calendar_id, account: "one@example.com" })).isError).toBe(true);
+      expect((await call(client, "get_event", { event_id: "abc", calendar_id, account: "one@example.com" })).isError).toBe(true);
+    }
+    expect(urls).toEqual([]);
+  });
 });
 
 describe("reading mail", () => {
@@ -122,9 +148,45 @@ describe("reading mail", () => {
     const out = JSON.parse(r.text);
     expect(out.account).toBe("one@example.com");
     const m = out.messages[0];
-    expect(m.subject).toContain("");
+    expect(m.subject).toContain("\uE000");
     expect(m.injection_detected).toBe(true);
     expect(m.labels).toEqual(["INBOX", "Projects/Alpha"]);
     expect(m.body).toBeNull();
+  });
+
+  test("a Google error comes back as a tool error, not as data", async () => {
+    fakeGoogle();
+    const r = await call(await connect(), "get_email", { message_id: "boom", account: "one@example.com" });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("500");
+  });
+});
+
+describe("reading calendars", () => {
+  /** A shared calendar is named by whoever shared it. */
+  test("calendar names are marked", async () => {
+    fakeGoogle();
+    const r = await call(await connect(), "list_calendars", { account: "two@example.org" });
+    const [c] = JSON.parse(r.text);
+    expect(c.id).toBe("team@group.calendar.example");
+    expect(c.name).toContain("\uE000");
+  });
+});
+
+describe("errors", () => {
+  /** A local path carries the OS user name, and this text lands in a transcript. */
+  test("a missing credentials file says so, without the path", async () => {
+    const accountsFile = join(dir, "accounts.json");
+    const { readFileSync, writeFileSync } = await import("node:fs");
+    const saved = readFileSync(accountsFile, "utf8");
+    writeFileSync(accountsFile, JSON.stringify({ accounts: [{ email: "ghost@example.com" }] }));
+    try {
+      const r = await call(await connect(), "list_labels");
+      expect(r.isError).toBe(true);
+      expect(r.text).toContain("No stored credentials");
+      expect(r.text).not.toContain(dir);
+    } finally {
+      writeFileSync(accountsFile, saved);
+    }
   });
 });

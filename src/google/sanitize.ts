@@ -186,12 +186,14 @@ export function sanitizeEmail(
 
   // Detect injection in raw content (before datamarking). Scan the body too,
   // since that's where real attacks hide.
+  const attachments = extractAttachments(msg.payload);
   const injection = detectInjectionMulti(
     rawFrom,
     rawTo,
     rawSubject,
     rawSnippet,
     rawBody,
+    ...attachments.map((a) => a.filename),
   );
 
   return {
@@ -205,9 +207,10 @@ export function sanitizeEmail(
     date: datamark(rawDate),
     snippet: datamark(rawSnippet.substring(0, 200)),
     body: opts.includeBody ? datamark(rawBody) : null,
-    attachments: extractAttachments(msg.payload).map((a) => ({
+    attachments: attachments.map((a) => ({
       ...a,
       filename: datamark(a.filename), // untrusted, sender-controlled
+      mime_type: datamark(a.mime_type), // from the sender's Content-Type
     })),
     labels: msg.labelIds ?? [],
     // No Message-ID, In-Reply-To or References. They are sender-written and
@@ -268,12 +271,13 @@ export function sanitizeCalendarEvent(
       (e) => e.entryPointType === "video",
     )?.uri ??
     null;
-  const meetingLink = candidate && /^https:\/\/\S+$/.test(candidate) ? candidate : null;
+  // Printable ASCII only: \S would let a zero-width space through.
+  const meetingLink = candidate && /^https:\/\/[\x21-\x7E]+$/.test(candidate) ? candidate : null;
 
   const isVirtual = !!meetingLink || /zoom|meet|teams/i.test(rawLocation ?? "");
 
   // Detect injection in raw content
-  const injection = detectInjectionMulti(rawTitle, rawDescription, rawLocation);
+  const injection = detectInjectionMulti(rawTitle, rawDescription, rawLocation, meetingLink);
 
   // Truncate description to 100 chars: never return full descriptions
   const descSnippet = rawDescription.length > 100

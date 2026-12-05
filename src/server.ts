@@ -6,7 +6,8 @@
 // a tool that does not exist cannot be misused.
 //
 // buildServer() is called once per session. One SDK server instance cannot
-// serve two clients at once; the second sees no tools.
+// serve two clients at once: with SDK 1.32 the second connect() throws
+// "Already connected to a transport".
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -43,9 +44,14 @@ async function account(requested?: string): Promise<string> {
   return match;
 }
 
-/** Auth failures are named precisely: they need the account reconnected, not a retry. */
-function describe(e: unknown): string {
-  const s = String(e);
+/**
+ * Auth failures are named precisely: they need the account reconnected, not
+ * a retry. Local paths are cut out, since they carry the OS user name and
+ * this text ends up in a chat transcript.
+ */
+function explain(e: unknown): string {
+  const s = String(e).replace(/(['"])\/[^'"]*\1/g, "<path>");
+  if (/ENOENT|no such file/i.test(s)) return "No stored credentials for this account; connect it again.";
   if (auth.isAuthError(e)) {
     return `Google access for this account has expired or was revoked; reconnect it. (${s.slice(0, 160)})`;
   }
@@ -53,7 +59,7 @@ function describe(e: unknown): string {
 }
 
 function run(name: string, fn: () => Promise<unknown>): Promise<Result> {
-  return fn().then(ok, (e) => fail(`${name} failed: ${describe(e)}`));
+  return fn().then(ok, (e) => fail(`${name} failed: ${explain(e)}`));
 }
 
 /**
@@ -61,10 +67,15 @@ function run(name: string, fn: () => Promise<unknown>): Promise<Result> {
  * "../../drafts" would reach a different endpoint than the tool names.
  * Gmail and Calendar ids are letters, digits, "_" and "-".
  */
-const ID = z.string().regex(/^[A-Za-z0-9_-]{1,200}$/, "not a Gmail or Calendar id");
+const ID = z.string().regex(/^[A-Za-z0-9_-]{1,1024}$/, "not a Gmail or Calendar id");
 const ACCOUNT = z.string().optional().describe("Which connected account. Required when more than one is connected; see list_accounts.");
-const CALENDAR = z.string().default("primary").describe("Calendar id from list_calendars, or primary.");
-const TIME = z.string().describe("ISO 8601 with offset, e.g. 2026-07-28T00:00:00+02:00");
+// Calendar ids hold "@", "." and "#", so ID is too strict; encodeURIComponent
+// covers "/" and "?", and leaves "." and ".." alone, which new URL() would
+// then resolve as path segments. Found in review: ".." reached /events.
+const CALENDAR = z.string().min(1).max(1024)
+  .refine((v) => !/^\.{1,2}$/.test(v), "not a calendar id")
+  .default("primary").describe("Calendar id from list_calendars, or primary.");
+const TIME = z.string().describe("ISO 8601 with offset, e.g. 2026-07-28T00:00:00Z");
 
 async function fetchLabels(email: string): Promise<GmailLabel[]> {
   return ((await auth.gmailFetch(email, "labels")) as { labels?: GmailLabel[] }).labels ?? [];
@@ -91,12 +102,14 @@ export function buildServer(): McpServer {
   server.registerTool("list_accounts", {
     description: "The Google accounts connected to Porter. Pass one as `account` to any other tool.",
     annotations: { ...READ, openWorldHint: false },
-  }, () => run("list_accounts", async () => ({ accounts: await auth.listAccounts() })));
+  }, () => run("list_accounts", async () => ({
+    accounts: await auth.listAccounts().catch(() => [] as string[]),
+  })));
 
   // ── Gmail ─────────────────────────────────────────────────────────────────
 
   server.registerTool("list_emails", {
-    description: "Search one account's mail with a Gmail query, e.g. 'is:unread', 'from:a@example.com newer_than:7d'. Returns headers, snippet and labels; bodies only if asked.",
+    description: "Search one account's mail with a Gmail query, e.g. 'is:unread', 'from:a@example.com newer_than:7d'. Returns headers, snippet and labels; bodies only if asked. Newest first, at most max_results.",
     inputSchema: {
       query: z.string().default("is:unread"),
       max_results: z.number().int().min(1).max(50).default(15),
@@ -162,7 +175,7 @@ export function buildServer(): McpServer {
   const calendarPath = (id: string) => `calendars/${encodeURIComponent(id)}`;
 
   server.registerTool("list_events", {
-    description: "Events in a time range, in start order, at most 50.",
+    description: "Events in a time range, in start order, at most 50. A full page means there may be more: narrow the range.",
     inputSchema: { time_min: TIME, time_max: TIME, calendar_id: CALENDAR, account: ACCOUNT },
     annotations: READ,
   }, (a) => run("list_events", async () => {

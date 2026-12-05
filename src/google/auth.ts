@@ -11,11 +11,16 @@ import { dirname, join } from "node:path";
 // Refresh tokens are stored as plain JSON (0600, in a 0700 dir) for now.
 // Encrypted at rest is step 4 in docs/plan.md, together with account records
 // that name their OAuth client.
-const ACCOUNTS_FILE =
+//
+// Read on every call, not once at import: a module-level constant froze
+// whichever value the first importer saw, so in a test run the second test
+// file's temp dir was silently ignored, and a test that imported this first
+// would have pointed every later one at the real credentials directory.
+const accountsFile = () =>
   process.env.PORTER_ACCOUNTS_FILE ??
   join(homedir(), ".config/porter-google-mcp/accounts.json");
 
-const CREDENTIALS_DIR =
+const credentialsDir = () =>
   process.env.PORTER_CREDENTIALS_DIR ??
   join(homedir(), ".local/share/porter-google-mcp/credentials");
 
@@ -83,7 +88,7 @@ const tokenCaches = new Map<string, TokenCache>();
 // ─── Public API ─────────────────────────────────────────────────────────────
 
 export async function listAccounts(): Promise<string[]> {
-  const raw = await readFile(ACCOUNTS_FILE, "utf-8");
+  const raw = await readFile(accountsFile(), "utf-8");
   const data = JSON.parse(raw) as { accounts: AccountEntry[] };
   const all = data.accounts.map((a) => a.email);
   const allowed = getAllowedAccounts();
@@ -106,7 +111,7 @@ export function credentialsFileName(email: string): string {
 // would let a restricted process plant one for an account it must not reach.
 export async function loadCredentials(email: string): Promise<StoredCredential> {
   ensureAccountAllowed(email);
-  const raw = await readFile(join(CREDENTIALS_DIR, credentialsFileName(email)), "utf-8");
+  const raw = await readFile(join(credentialsDir(), credentialsFileName(email)), "utf-8");
   return JSON.parse(raw) as StoredCredential;
 }
 
@@ -124,7 +129,7 @@ export async function saveCredentials(params: {
   const { email, clientId, clientSecret, refreshToken, scopes } = params;
   ensureAccountAllowed(email);
 
-  const credsFile = join(CREDENTIALS_DIR, credentialsFileName(email));
+  const credsFile = join(credentialsDir(), credentialsFileName(email));
 
   const credentials: StoredCredential = {
     type: "authorized_user",
@@ -134,13 +139,13 @@ export async function saveCredentials(params: {
     scopes,
   };
 
-  await mkdir(CREDENTIALS_DIR, { recursive: true, mode: 0o700 });
+  await mkdir(credentialsDir(), { recursive: true, mode: 0o700 });
   await writeFile(credsFile, JSON.stringify(credentials, null, 2), { mode: 0o600 });
 
   // Make sure the account is registered so listAccounts() finds it.
   let accountsData: { accounts: AccountEntry[] } = { accounts: [] };
   try {
-    accountsData = JSON.parse(await readFile(ACCOUNTS_FILE, "utf-8"));
+    accountsData = JSON.parse(await readFile(accountsFile(), "utf-8"));
   } catch {
     // file missing: that's fine, we'll create it
   }
@@ -150,15 +155,15 @@ export async function saveCredentials(params: {
       category: "personal",
       description: `Added at ${new Date().toISOString()}`,
     });
-    await mkdir(dirname(ACCOUNTS_FILE), { recursive: true, mode: 0o700 });
-    await writeFile(ACCOUNTS_FILE, JSON.stringify(accountsData, null, 2), { mode: 0o600 });
+    await mkdir(dirname(accountsFile()), { recursive: true, mode: 0o700 });
+    await writeFile(accountsFile(), JSON.stringify(accountsData, null, 2), { mode: 0o600 });
   }
 
   // Bust the in-process token cache so the next API call refreshes against
   // the new refresh_token immediately.
   tokenCaches.delete(email);
 
-  return { credentialsFile: credsFile, accountsFile: ACCOUNTS_FILE };
+  return { credentialsFile: credsFile, accountsFile: accountsFile() };
 }
 
 export async function getAccessToken(email: string): Promise<string> {

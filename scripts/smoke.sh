@@ -17,9 +17,12 @@ node --input-type=module -e "await import('porter-google-mcp')"
 
 # Importing is not proof that `npx porter-google-mcp` works: start the
 # installed bin and ask it for its tools over stdio, as a client would.
-PORTER_ACCOUNTS_FILE="$tmp/none.json" node --input-type=module -e "
+PORTER_ACCOUNTS_FILE="$tmp/none.json" PORTER_CREDENTIALS_DIR="$tmp/none" node --input-type=module -e "
 import { spawn } from 'node:child_process';
 const p = spawn('./node_modules/.bin/porter-google-mcp', [], { stdio: ['pipe', 'pipe', 'inherit'] });
+p.on('exit', (code) => { console.error('smoke: bin exited early with ' + code); process.exit(1); });
+// Exactly these, so a dropped tool or a write tool added by mistake fails here.
+const expected = 'freebusy get_email get_event get_thread list_accounts list_calendars list_emails list_events list_labels';
 const send = (m) => p.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n');
 let buf = '';
 const timer = setTimeout(() => { console.error('smoke: no tools/list answer'); process.exit(1); }, 10000);
@@ -33,9 +36,13 @@ p.stdout.on('data', (d) => {
     }
     if (m.id === 2) {
       clearTimeout(timer);
-      console.error('smoke: bin answered tools/list with ' + m.result.tools.length + ' tools');
+      p.removeAllListeners('exit');
       p.kill();
-      process.exit(m.result.tools.length > 0 ? 0 : 1);
+      if (m.error) { console.error('smoke: tools/list failed: ' + JSON.stringify(m.error)); process.exit(1); }
+      const names = m.result.tools.map((t) => t.name).sort().join(' ');
+      if (names !== expected) { console.error('smoke: unexpected tools: ' + names); process.exit(1); }
+      console.error('smoke: bin answered tools/list with the ' + m.result.tools.length + ' read-only tools');
+      process.exit(0);
     }
   }
   buf = buf.slice(buf.lastIndexOf('\\n') + 1);

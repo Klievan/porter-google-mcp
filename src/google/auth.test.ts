@@ -3,15 +3,21 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-// auth.ts reads its paths at import time. Point them at an empty temp dir
-// first, so no test can ever read real credentials or reach Google with them.
+// Point auth.ts at an empty temp dir before anything runs, so no test can
+// ever read real credentials or reach Google with them.
 const dir = mkdtempSync(join(tmpdir(), "porter-auth-"));
 process.env.PORTER_CREDENTIALS_DIR = join(dir, "credentials");
 process.env.PORTER_ACCOUNTS_FILE = join(dir, "accounts.json");
 const auth = await import("./auth.ts");
 
 const realFetch = globalThis.fetch;
-beforeEach(() => { delete process.env.PORTER_ALLOWED_ACCOUNTS; });
+beforeEach(() => {
+  // auth.ts reads the paths per call, and another test file may have
+  // pointed them elsewhere since this one loaded.
+  process.env.PORTER_CREDENTIALS_DIR = join(dir, "credentials");
+  process.env.PORTER_ACCOUNTS_FILE = join(dir, "accounts.json");
+  delete process.env.PORTER_ALLOWED_ACCOUNTS;
+});
 afterEach(() => {
   delete process.env.PORTER_ALLOWED_ACCOUNTS;
   globalThis.fetch = realFetch;
