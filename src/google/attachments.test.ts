@@ -91,6 +91,13 @@ describe("readAttachment", () => {
     expect(out).toBe("# Sheet 1\na\t2");
   });
 
+  /** Word starts nearly every paragraph with <w:pPr>; found in review, it once blanked the text. */
+  test("paragraphs as Word writes them, with properties and proofing marks", () => {
+    const xml = '<w:p w:rsidR="00"><w:pPr><w:pStyle w:val="x"/></w:pPr><w:r><w:t>Hel</w:t></w:r><w:proofErr w:type="spellStart"/><w:r><w:t>lo</w:t></w:r></w:p>' +
+      '<w:p><w:pPr/><w:r><w:t>World</w:t></w:r></w:p>';
+    expect(docxText(docx(xml))).toBe("Hello\nWorld\n");
+  });
+
   test("deleted revisions in a Word document are dropped", () => {
     expect(docxText(docx("<w:p><w:r><w:t>kept</w:t><w:delText>gone</w:delText></w:r></w:p>"))).toBe("kept\n");
   });

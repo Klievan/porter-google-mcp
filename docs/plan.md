@@ -338,7 +338,7 @@ imports them from Porter, so there is one copy, not two.
    loopback redirect, identity from the grant, token stored encrypted, prints
    the config block for Claude Desktop and Claude Code).
 6. **Done (2026-12-07):** `read_attachment` reads PDFs (unpdf), .docx and
-   .xlsx (fflate plus regexes over the XML), .csv and plain text, and
+   .xlsx (fflate plus a linear scan of the XML), .csv and plain text, and
    returns images as images. Text and filenames are datamarked and
    scanned, the filename included. A file whose bytes do not match its
    label is refused, images included (typed by their bytes, 5 MB at most).

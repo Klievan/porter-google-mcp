@@ -27,7 +27,7 @@ const MAX_ENTRY_BYTES = 20 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024; // the Anthropic API refuses larger images
 const MAX_PDF_PAGES = 50;
 const WORKER_TIMEOUT = 20_000;
-const WORKER_MEMORY_MB = 256;
+const WORKER_MEMORY_MB = 256; // the JS heap only; byte buffers (inflated streams) are bounded by the time limit
 
 export type Readable =
   | { kind: "image"; mimeType: string; base64: string }
@@ -60,6 +60,20 @@ function imageType(b: Uint8Array): string | undefined {
 export function readAttachment(
   bytes: Uint8Array, mimeType: string, filename: string, opts: { timeoutMs?: number } = {},
 ): Promise<Readable> {
+  // One worker at a time: parallel calls would each take 256 MB or more.
+  // ponytail: a single queue; a small pool if reading many at once matters.
+  const turn = queue.then(() => inWorker(bytes, mimeType, filename, opts));
+  queue = turn.then(() => undefined, () => undefined);
+  return turn;
+}
+let queue: Promise<void> = Promise.resolve();
+
+/**
+ * The worker loads this very file by import.meta.url, so dist/ must stay
+ * unbundled: in a bundle it would load everything, and anything printed
+ * would land on the server's stdio channel.
+ */
+function inWorker(bytes: Uint8Array, mimeType: string, filename: string, opts: { timeoutMs?: number }): Promise<Readable> {
   return new Promise((resolve, reject) => {
     // The worker runs this same file; see the bottom.
     const w = new Worker(new URL(import.meta.url), {
@@ -127,7 +141,8 @@ async function pdfText(bytes: Uint8Array): Promise<Readable> {
   let out = "";
   const last = Math.min(doc.numPages, MAX_PDF_PAGES);
   for (let n = 1; n <= last && out.length <= MAX_TEXT_CHARS; n++) {
-    const content = await (await doc.getPage(n)).getTextContent();
+    const content = await doc.getPage(n).then((page) => page.getTextContent())
+      .catch(() => { throw new Error(`page ${n} of the PDF could not be read`); });
     for (const item of content.items) {
       if ("str" in item) out += item.str + (item.hasEOL ? "\n" : "");
     }
@@ -172,6 +187,20 @@ export const unxml = (s: string) =>
     return cp <= 0x10ffff ? String.fromCodePoint(cp) : "�";
   });
 
+const TAG_END = new Set([" ", ">", "/", "\t", "\n", "\r"]);
+
+/**
+ * The next real <tag at or after from. A plain indexOf also stops at tags
+ * that merely start the same way (<w:pPr, <w:proofErr for w:p); found in
+ * review, ending paragraphs there made every real Word document blank.
+ * Each skip moves forward, so the scan stays linear.
+ */
+function nextOpen(xml: string, open: string, from: number): number {
+  let i = xml.indexOf(open, from);
+  while (i !== -1 && !TAG_END.has(xml[i + open.length] ?? "")) i = xml.indexOf(open, i + 1);
+  return i;
+}
+
 /** The pieces between each <tag ...> and the next </tag>, scanned linearly. */
 function elements(xml: string, tag: string): Array<{ attrs: string; inner: string }> {
   const out: Array<{ attrs: string; inner: string }> = [];
@@ -181,26 +210,20 @@ function elements(xml: string, tag: string): Array<{ attrs: string; inner: strin
   // kept for the next element, so the scan stays linear even when closes
   // are missing (a quadratic rescan was the review's hang).
   let end = -2; // -2: not searched yet; -1: none left
-  let i = xml.indexOf(open);
+  let i = nextOpen(xml, open, 0);
   while (i !== -1) {
-    const after = xml[i + open.length];
-    if (after !== " " && after !== ">" && after !== "/" && after !== "\t" && after !== "\n" && after !== "\r") {
-      i = xml.indexOf(open, i + 1); // <rows, <col: a different tag
-      continue;
-    }
     const gt = xml.indexOf(">", i);
     if (gt === -1) break;
     const attrs = xml.slice(i + open.length, gt);
+    const next = nextOpen(xml, open, gt);
     if (attrs.endsWith("/")) {
       out.push({ attrs: attrs.slice(0, -1), inner: "" });
-      i = xml.indexOf(open, gt);
-      continue;
+    } else {
+      if (end !== -1 && end < gt) end = xml.indexOf(close, gt);
+      // An element missing its close ends where the next one starts.
+      const stop = end === -1 ? (next === -1 ? xml.length : next) : next !== -1 && next < end ? next : end;
+      out.push({ attrs, inner: xml.slice(gt + 1, stop) });
     }
-    const next = xml.indexOf(open, gt);
-    if (end !== -1 && end < gt) end = xml.indexOf(close, gt);
-    // An element missing its close ends where the next one starts.
-    const stop = end === -1 ? (next === -1 ? xml.length : next) : next !== -1 && next < end ? next : end;
-    out.push({ attrs, inner: xml.slice(gt + 1, stop) });
     i = next;
   }
   return out;
