@@ -327,7 +327,9 @@ imports them from Porter, so there is one copy, not two.
    OAuth client, with PKCE, identity only from the grant (no fallback to the
    hint), and a grant missing a needed scope refused. Scopes are now only
    what the tools use: `gmail.modify` and `calendar` (or their read-only
-   versions), plus identity. `tasks` is left out because no tool uses it.
+   versions), plus identity, and `drive.readonly`, which is optional: an
+   account without it keeps mail and calendar, and the Drive tools tell it
+   to run `add` again. `tasks` is left out because no tool uses it.
    Still to do: `--client <name>`, which needs step 4's multi-client accounts,
    and write tools must check that an account's granted scopes allow the
    write before calling Google. Originally:
@@ -350,7 +352,20 @@ imports them from Porter, so there is one copy, not two.
    are read page by page, 50 pages at most. Both libraries are pinned
    exactly to their previous release, since each had published a new one
    the same day.
-7. Drive and Docs read (`drive.readonly`, re-consent per account).
+7. **Done (2026-12-07):** `search_drive` and `read_drive_file`, under
+   `drive.readonly` in both full and read-only grants (no tool writes to
+   Drive). Search is built from fixed clauses and escaped literals, never
+   the model's raw query, and leaves out the trash. Docs and Slides export
+   as text, a Sheet as .xlsx (CSV export gives only the first sheet), and
+   uploaded files go through the attachment reader. Shortcuts are followed
+   once, and only ids checked by Porter go into a path. Bytes are streamed
+   and stopped at the cap, with a 60 second limit. Drive's 403 refusals
+   that are not about the grant (downloads turned off, export too large,
+   rate limits, domain policy) get plain messages, so the model does not
+   tell the human to reconnect. Others' files are marked in search
+   results, and names are scanned. Drive is optional at consent: an
+   account without it is told to run `add` again instead of meeting a 403.
+   The read-only check is now an allowlist of scopes.
 8. Sending attachments, with the approval showing each attachment.
 9. **Deferred (2026-12-07).** Remote use goes through Porter on stdio on
    the owner's own machine first: Claude Code's Remote Control from the

@@ -21,16 +21,21 @@ const TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
 const USERINFO = "https://openidconnect.googleapis.com/v1/userinfo";
 
 const G = "https://www.googleapis.com/auth/";
-// Only what the tools use. Drive is added with the Drive tools (step 7),
-// with a fresh consent per account.
+// Only what the tools use.
+// Drive is read-only in both: no Porter tool writes to Drive. drive.file
+// would be the narrower scope, but it only reaches files Porter created,
+// so it cannot read an existing Doc. drive.readonly is a restricted scope:
+// fine for an unverified app used by its own owner, and the reason a
+// verified public app would need Google's security assessment.
 export const SCOPES = {
   full: [`${G}gmail.modify`, `${G}calendar`],
   readOnly: [`${G}gmail.readonly`, `${G}calendar.readonly`],
+  drive: [`${G}drive.readonly`],
   identity: ["openid", `${G}userinfo.email`],
 };
 
 export function scopesFor(readOnly: boolean): string[] {
-  return [...(readOnly ? SCOPES.readOnly : SCOPES.full), ...SCOPES.identity];
+  return [...(readOnly ? SCOPES.readOnly : SCOPES.full), ...SCOPES.drive, ...SCOPES.identity];
 }
 
 export interface OAuthClient {
@@ -136,16 +141,21 @@ export async function finishConsent(client: OAuthClient, req: ConsentRequest, co
   // when a reconnect is refused (found in review). It stays listed at
   // myaccount.google.com/permissions.
   const granted = (body.scope ?? "").split(" ").filter(Boolean);
-  const missing = req.scopes.filter((s) => s !== "openid" && !granted.includes(s));
+  // Drive is optional: unticking it should not cost the account its mail.
+  // The Drive tools tell an account without it to run add again.
+  const missing = req.scopes.filter((s) => s !== "openid" && !SCOPES.drive.includes(s) && !granted.includes(s));
   if (missing.length) {
     throw new Error(`Not every permission was granted. Missing: ${missing.map((s) => s.replace(G, "")).join(", ")}. Run add again and leave those ticked.`);
   }
   // A read-only account must hold a token that cannot write. If Google
   // folds in write scopes from an earlier grant, refuse it rather than
   // store a write token under a read-only label.
-  const extra = req.scopes.includes(SCOPES.readOnly[0]!) ? SCOPES.full.filter((s) => granted.includes(s)) : [];
+  // An allowlist, not a list of known write scopes: anything not asked for
+  // that is not a read-only or identity scope (drive, gmail.send, ...) counts.
+  const harmless = (s: string) => req.scopes.includes(s) || s.endsWith(".readonly") || ["openid", "email", "profile", `${G}userinfo.email`, `${G}userinfo.profile`].includes(s);
+  const extra = req.scopes.includes(SCOPES.readOnly[0]!) ? granted.filter((s) => !harmless(s)) : [];
   if (extra.length) {
-    throw new Error(`Google also granted ${extra.map((s) => s.replace(G, "")).join(", ")} from an earlier connection, so this token could write. To make the account read-only, remove Porter's access at myaccount.google.com/permissions (this also disconnects it from Porter) and run add --read-only again.`);
+    throw new Error(`Google also granted ${extra.map((s) => s.replace(G, "")).join(", ")} from an earlier connection, which was not asked for and may allow writing. To make the account read-only, remove Porter's access at myaccount.google.com/permissions (this also disconnects it from Porter) and run add --read-only again.`);
   }
 
   const who = await fetch(USERINFO, {

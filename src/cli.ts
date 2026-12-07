@@ -153,8 +153,9 @@ async function add(argv: string[]): Promise<void> {
         }
       });
     });
-    const { email } = await finishConsent(client, req, code);
+    const { email, scopes } = await finishConsent(client, req, code);
     say(`Connected ${email}${readOnly ? " (read-only)" : ""}.`);
+    if (!scopes.some((s) => s.endsWith("/drive.readonly"))) say("Drive was not granted, so the Drive tools will not work for it. Run add again and leave Drive ticked to allow them.");
     printConfig();
   } finally {
     server.close();
