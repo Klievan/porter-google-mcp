@@ -22,7 +22,8 @@ on their own say-so.
 > Status: early. Mail and calendar reads work over stdio, and `add`
 > connects accounts. With writes turned on, Porter can draft, label,
 > archive and mark mail, and in a client that can ask you (Claude Code
-> today), send after your explicit yes. The decisions are in
+> today), send after your explicit yes. Attachments can be read (PDF, Word,
+> Excel, CSV, images); sending them comes later. The decisions are in
 > [docs/plan.md](docs/plan.md); the Google layer comes out of a personal
 > assistant where it has run in daily use through 2026.
 

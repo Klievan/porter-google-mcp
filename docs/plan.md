@@ -337,10 +337,23 @@ imports them from Porter, so there is one copy, not two.
    `porter-google-mcp add [--client <name>]` (per account: browser consent,
    loopback redirect, identity from the grant, token stored encrypted, prints
    the config block for Claude Desktop and Claude Code).
-6. Office attachment reading.
+6. **Done (2026-12-07):** `read_attachment` reads PDFs (unpdf), .docx and
+   .xlsx (fflate plus regexes over the XML), .csv and plain text, and
+   returns images as images. Text and filenames are datamarked and
+   scanned. A file whose bytes do not match its label is refused. Zip
+   entries are capped, against bombs. Both libraries are pinned exactly to
+   their previous release, since each had published a new one the same day.
 7. Drive and Docs read (`drive.readonly`, re-consent per account).
 8. Sending attachments, with the approval showing each attachment.
-9. Streamable HTTP + OAuth 2.1, webhook Approver, claude.ai connector
+9. **Deferred (2026-12-07).** Remote use goes through Porter on stdio on
+   the owner's own machine first: Claude Code's Remote Control from the
+   phone, or SSH to a box running Porter and Claude Code. Neither puts
+   Porter on the internet. Still to check: whether the elicitation prompt
+   reaches the phone through Remote Control. If phone use needs more, the
+   remote server's login delegates to Google, with an allowlist of the
+   owner's addresses; Porter issues its own short-lived, audience-bound
+   tokens with rotating refresh tokens, and never passes Google tokens
+   through. Originally: Streamable HTTP + OAuth 2.1, webhook Approver, claude.ai connector
    behind your own tunnel. Docker image and a short self-hosting guide.
 10. Presentation, then publish:
     - `--demo` mode on synthetic accounts and mail (shared with the tests),

@@ -49,6 +49,8 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@napi-rs/keyring": "^2.1.2",
+    "fflate": "0.8.3",
+    "unpdf": "2.2.3",
     "zod": "^4.6.7"
   }
 }

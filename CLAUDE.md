@@ -8,8 +8,8 @@ use; that assistant then consumes Porter as a dependency.
 **Status: steps 3 and 5 started.** The Google layer, the read tools (mail
 and calendar, over stdio), `setup`/`add`/`list` on the command line, the
 Approver, the yellow mail tools and the send tools behind it are in, with
-tests. Sending asks through elicitation; the approval card waits for the
-spike. The approval spike in `spike/`
+tests, as are encrypted tokens and reading attachments. Sending asks
+through elicitation; the approval card waits for the spike. The approval spike in `spike/`
 waits on client runs. Read `docs/plan.md` before
 proposing anything: it records what was decided on 2026-12-04 and
 why, plus the decisions still open. Do not reopen a settled one as if it

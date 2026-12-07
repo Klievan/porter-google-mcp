@@ -22,7 +22,7 @@ import { spawn } from 'node:child_process';
 const p = spawn('./node_modules/.bin/porter-google-mcp', [], { stdio: ['pipe', 'pipe', 'inherit'] });
 p.on('exit', (code) => { console.error('smoke: bin exited early with ' + code); process.exit(1); });
 // Exactly these, so a dropped tool or a write tool added by mistake fails here.
-const expected = 'freebusy get_email get_event get_thread list_accounts list_calendars list_emails list_events list_labels';
+const expected = 'freebusy get_email get_event get_thread list_accounts list_calendars list_emails list_events list_labels read_attachment';
 const send = (m) => p.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n');
 let buf = '';
 const timer = setTimeout(() => { console.error('smoke: no tools/list answer'); process.exit(1); }, 10000);
