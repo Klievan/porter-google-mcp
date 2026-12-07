@@ -23,7 +23,9 @@ on their own say-so.
 > connects accounts. With writes turned on, Porter can draft, label,
 > archive and mark mail, and in a client that can ask you (Claude Code
 > today), send after your explicit yes. Attachments can be read (PDF, Word,
-> Excel, CSV, images); sending them comes later. The decisions are in
+> Excel, CSV, images), and so can Google Drive: search it, and read Docs,
+> Sheets, Slides and uploaded files. Drive access is read-only. Sending
+> attachments comes later. The decisions are in
 > [docs/plan.md](docs/plan.md); the Google layer comes out of a personal
 > assistant where it has run in daily use through 2026.
 
@@ -60,6 +62,7 @@ bun install && bun run build
 node dist/bin.js setup               # how to create your own OAuth client, once
 node dist/bin.js setup ~/Downloads/client_secret_....json
 node dist/bin.js add                 # once per account; --read-only for a token that cannot write
+                                     # (an account added before Drive support: run add again)
 ```
 
 `add` ends by printing the lines to paste into Claude Code or Claude

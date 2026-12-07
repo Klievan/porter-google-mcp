@@ -282,6 +282,7 @@ export function isAuthError(err: unknown): boolean {
 
 const GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me/";
 const CALENDAR = "https://www.googleapis.com/calendar/v3/";
+const DRIVE = "https://www.googleapis.com/drive/v3/";
 
 async function call(
   email: string,
@@ -344,6 +345,29 @@ export async function calendarPost(email: string, path: string, body: unknown): 
 
 export async function calendarPatch(email: string, path: string, body: unknown): Promise<unknown> {
   return (await call(email, `Calendar API PATCH error (${path})`, CALENDAR + path, { method: "PATCH", body })).json();
+}
+
+export async function driveFetch(email: string, path: string, params?: Params): Promise<unknown> {
+  return (await call(email, `Drive API error (${path})`, withParams(DRIVE + path, params))).json();
+}
+
+/**
+ * A file's bytes, refused past max. Read as a stream and stopped at the
+ * cap, since an export's size is not known in advance and a header can lie.
+ */
+export async function driveBytes(email: string, path: string, params: Params, max: number): Promise<Uint8Array> {
+  const resp = await call(email, `Drive API error (${path})`, withParams(DRIVE + path, params));
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of resp.body ?? []) {
+    total += chunk.length;
+    if (total > max) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`the file is larger than ${Math.round(max / 1024 / 1024)} MB, too large to read here`);
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
 }
 
 export async function calendarDelete(email: string, path: string): Promise<void> {

@@ -23,14 +23,20 @@ const USERINFO = "https://openidconnect.googleapis.com/v1/userinfo";
 const G = "https://www.googleapis.com/auth/";
 // Only what the tools use. Drive is added with the Drive tools (step 7),
 // with a fresh consent per account.
+// Drive is read-only in both: no Porter tool writes to Drive. drive.file
+// would be the narrower scope, but it only reaches files Porter created,
+// so it cannot read an existing Doc. drive.readonly is a restricted scope:
+// fine for an unverified app used by its own owner, and the reason a
+// verified public app would need Google's security assessment.
 export const SCOPES = {
   full: [`${G}gmail.modify`, `${G}calendar`],
   readOnly: [`${G}gmail.readonly`, `${G}calendar.readonly`],
+  drive: [`${G}drive.readonly`],
   identity: ["openid", `${G}userinfo.email`],
 };
 
 export function scopesFor(readOnly: boolean): string[] {
-  return [...(readOnly ? SCOPES.readOnly : SCOPES.full), ...SCOPES.identity];
+  return [...(readOnly ? SCOPES.readOnly : SCOPES.full), ...SCOPES.drive, ...SCOPES.identity];
 }
 
 export interface OAuthClient {

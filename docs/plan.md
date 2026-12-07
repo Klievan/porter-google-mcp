@@ -350,7 +350,14 @@ imports them from Porter, so there is one copy, not two.
    are read page by page, 50 pages at most. Both libraries are pinned
    exactly to their previous release, since each had published a new one
    the same day.
-7. Drive and Docs read (`drive.readonly`, re-consent per account).
+7. **Done (2026-12-07):** `search_drive` and `read_drive_file`, under
+   `drive.readonly` in both full and read-only grants (no tool writes to
+   Drive). Search is built from fixed clauses and escaped literals, never
+   the model's raw query, and leaves out the trash. Docs and Slides export
+   as text, a Sheet as .xlsx (CSV export gives only the first sheet), and
+   uploaded files go through the attachment reader. Shortcuts are followed
+   once. Bytes are streamed and stopped at the cap. An account added
+   before Drive is told to run `add` again instead of meeting a 403.
 8. Sending attachments, with the approval showing each attachment.
 9. **Deferred (2026-12-07).** Remote use goes through Porter on stdio on
    the owner's own machine first: Claude Code's Remote Control from the
