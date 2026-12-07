@@ -288,7 +288,7 @@ async function call(
   email: string,
   label: string,
   url: string,
-  init: { method?: string; body?: unknown } = {},
+  init: { method?: string; body?: unknown; signal?: AbortSignal } = {},
   okStatuses: number[] = [],
 ): Promise<Response> {
   const token = await getAccessToken(email);
@@ -299,6 +299,7 @@ async function call(
       ...(init.body === undefined ? {} : { "Content-Type": "application/json" }),
     },
     ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+    ...(init.signal ? { signal: init.signal } : {}),
   });
   if (!resp.ok && !okStatuses.includes(resp.status)) {
     const text = await resp.text();
@@ -347,8 +348,36 @@ export async function calendarPatch(email: string, path: string, body: unknown):
   return (await call(email, `Calendar API PATCH error (${path})`, CALENDAR + path, { method: "PATCH", body })).json();
 }
 
+// Drive answers 403 for refusals that have nothing to do with the grant.
+// Left as a bare 403, isAuthError would read them as revoked access and the
+// model would tell the human to reconnect (found in review). These reasons
+// get a plain message without the status; any other 403 stays an auth error.
+const DRIVE_REFUSALS: Record<string, string> = {
+  cannotDownloadFile: "the owner has turned off downloading for this file",
+  cannotDownloadAbusiveFile: "Google has flagged this file as abusive and will not hand it out",
+  exportSizeLimitExceeded: "the file is too large for Google to export (10 MB)",
+  userRateLimitExceeded: "Drive is rate limiting this account; try again in a minute",
+  rateLimitExceeded: "Drive is rate limiting this account; try again in a minute",
+  domainPolicy: "the account's Workspace policy does not allow this app to read Drive",
+  insufficientFilePermissions: "this account cannot read that file",
+};
+const DRIVE_TIMEOUT = 60_000;
+
+async function driveCall(email: string, path: string, url: string): Promise<Response> {
+  const resp = await call(email, `Drive API error (${path})`, url, { signal: AbortSignal.timeout(DRIVE_TIMEOUT) }, [403]);
+  if (resp.status !== 403) return resp;
+  const text = await resp.text();
+  let reason: string | undefined;
+  try {
+    reason = (JSON.parse(text) as { error?: { errors?: Array<{ reason?: string }> } }).error?.errors?.[0]?.reason;
+  } catch { /* not JSON: treated as an auth error below */ }
+  const plain = reason ? DRIVE_REFUSALS[reason] : undefined;
+  if (plain) throw new Error(`Drive refused: ${plain}`);
+  throw new Error(`Drive API error (${path}): 403 ${text}`);
+}
+
 export async function driveFetch(email: string, path: string, params?: Params): Promise<unknown> {
-  return (await call(email, `Drive API error (${path})`, withParams(DRIVE + path, params))).json();
+  return (await driveCall(email, path, withParams(DRIVE + path, params))).json();
 }
 
 /**
@@ -356,13 +385,13 @@ export async function driveFetch(email: string, path: string, params?: Params): 
  * cap, since an export's size is not known in advance and a header can lie.
  */
 export async function driveBytes(email: string, path: string, params: Params, max: number): Promise<Uint8Array> {
-  const resp = await call(email, `Drive API error (${path})`, withParams(DRIVE + path, params));
+  const resp = await driveCall(email, path, withParams(DRIVE + path, params));
   const chunks: Uint8Array[] = [];
   let total = 0;
   for await (const chunk of resp.body ?? []) {
     total += chunk.length;
     if (total > max) {
-      await resp.body?.cancel().catch(() => {});
+      // Leaving the loop by throwing is what cancels the stream.
       throw new Error(`the file is larger than ${Math.round(max / 1024 / 1024)} MB, too large to read here`);
     }
     chunks.push(chunk);

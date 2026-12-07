@@ -137,6 +137,20 @@ describe("finishConsent", () => {
     expect(await listAccounts().catch(() => [])).toEqual([]);
   });
 
+  /** Unticking Drive should not cost the account its mail. */
+  test("a grant without Drive is accepted", async () => {
+    const req = startConsent(client, REDIRECT);
+    fakeGoogle({ access_token: "a", refresh_token: "r", scope: granted().replace(/\S*drive\S*/, "") }, { email: "ann@example.com" });
+    expect((await finishConsent(client, req, "code")).scopes.some((s) => s.includes("drive"))).toBe(false);
+  });
+
+  test("a read-only grant with Drive read is accepted, one with any other write scope is not", async () => {
+    fakeGoogle({ access_token: "a", refresh_token: "r", scope: granted(true) }, { email: "ann@example.com" });
+    await finishConsent(client, startConsent(client, REDIRECT, { readOnly: true }), "code");
+    fakeGoogle({ access_token: "a", refresh_token: "r", scope: `${granted(true)} https://www.googleapis.com/auth/gmail.send` }, { email: "bob@example.com" });
+    await expect(finishConsent(client, startConsent(client, REDIRECT, { readOnly: true }), "code")).rejects.toThrow(/gmail.send/);
+  });
+
   test("refuses an unverified address", async () => {
     fakeGoogle({ access_token: "a", refresh_token: "r", scope: granted() }, { email: "ann@example.com", email_verified: false });
     await expect(finishConsent(client, startConsent(client, REDIRECT), "code")).rejects.toThrow(/not a verified/);

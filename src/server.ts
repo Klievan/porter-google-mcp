@@ -217,7 +217,7 @@ export function buildServer(opts: ServerOptions = {}): McpServer {
       text: z.string().max(200).optional().describe("Words that appear in the file's contents or name"),
       name: z.string().max(200).optional().describe("Words that appear in the file's name"),
       type: z.enum(["document", "spreadsheet", "presentation", "pdf", "folder", "any"]).default("any"),
-      modified_after: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "YYYY-MM-DD").optional(),
+      modified_after: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "YYYY-MM-DD").optional().describe("YYYY-MM-DD, from midnight UTC"),
       max_results: z.number().int().min(1).max(50).default(20),
       account: ACCOUNT,
     },
@@ -236,13 +236,18 @@ export function buildServer(opts: ServerOptions = {}): McpServer {
     const res = (await auth.driveFetch(email, "files", {
       q: q.join(" and "), pageSize: String(a.max_results), corpora: "allDrives",
       includeItemsFromAllDrives: "true", supportsAllDrives: "true",
-      fields: "files(id,name,mimeType,modifiedTime,size,owners(emailAddress),webViewLink)",
+      fields: "incompleteSearch,files(id,name,mimeType,modifiedTime,size,ownedByMe,owners(emailAddress),webViewLink)",
       ...(a.text ? {} : { orderBy: "modifiedTime desc" }), // Drive refuses orderBy with fullText
-    })) as { files?: DriveFile[] };
-    return (res.files ?? []).map((f) => ({
-      id: f.id, name: datamark(f.name ?? ""), type: f.mimeType, modified: f.modifiedTime,
+    })) as { files?: DriveFile[]; incompleteSearch?: boolean };
+    // Anyone can share a file with an account unasked, and fullText search
+    // surfaces it, so names are scanned and others' files are marked.
+    const files = (res.files ?? []).map((f) => ({
+      id: f.id, name: datamark(f.name ?? ""), type: safeMime(f.mimeType), modified: f.modifiedTime,
       ...(f.size ? { size: Number(f.size) } : {}), owners: (f.owners ?? []).map((o) => o.emailAddress), link: f.webViewLink,
+      ...(f.ownedByMe === false ? { shared_by_others: true } : {}),
+      ...(detectInjection(f.name ?? "").detected ? { injection_detected: true } : {}),
     }));
+    return { files, ...(res.incompleteSearch ? { note: "Drive searched only part of the shared drives; a missing file may still exist." } : {}) };
   }));
 
   server.registerTool("read_drive_file", {
@@ -254,12 +259,16 @@ export function buildServer(opts: ServerOptions = {}): McpServer {
     await ensureScope(email, "drive.readonly", "Drive");
     const fields = "id,name,mimeType,size,shortcutDetails";
     const ALL = { supportsAllDrives: "true" };
-    let f = (await auth.driveFetch(email, `files/${a.file_id}`, { fields, ...ALL })) as DriveFile;
+    // The id that goes into a path is always one checked here, never the
+    // one Drive echoes back.
+    let id = a.file_id;
+    let f = (await auth.driveFetch(email, `files/${id}`, { fields, ...ALL })) as DriveFile;
     // A shortcut is followed once, and its target checked like any id.
     if (f.mimeType === "application/vnd.google-apps.shortcut") {
       const target = f.shortcutDetails?.targetId ?? "";
       if (!DRIVE_ID.safeParse(target).success) throw new Error("the shortcut points nowhere usable");
-      f = (await auth.driveFetch(email, `files/${target}`, { fields, ...ALL })) as DriveFile;
+      id = target;
+      f = (await auth.driveFetch(email, `files/${id}`, { fields, ...ALL })) as DriveFile;
     }
     const mime = f.mimeType ?? "";
     let got;
@@ -268,13 +277,13 @@ export function buildServer(opts: ServerOptions = {}): McpServer {
     // exports at 10 MB.
     const exportAs = GOOGLE_EXPORTS[mime];
     if (exportAs) {
-      const bytes = await auth.driveBytes(email, `files/${f.id}/export`, { mimeType: exportAs.mime }, 10 * 1024 * 1024);
+      const bytes = await auth.driveBytes(email, `files/${id}/export`, { mimeType: exportAs.mime }, 10 * 1024 * 1024);
       got = await readAttachment(bytes, exportAs.mime, `export.${exportAs.ext}`);
     } else if (mime.startsWith("application/vnd.google-apps.")) {
-      throw new Error(`a ${mime.replace("application/vnd.google-apps.", "Google ")} cannot be read as a document`);
+      throw new Error(`this kind of Google file (${safeMime(mime)}) cannot be read as a document; Docs, Sheets and Slides can`);
     } else {
       if (Number(f.size ?? 0) > 25 * 1024 * 1024) throw new Error("the file is larger than 25 MB, too large to read here");
-      const bytes = await auth.driveBytes(email, `files/${f.id}`, { alt: "media", ...ALL }, 25 * 1024 * 1024);
+      const bytes = await auth.driveBytes(email, `files/${id}`, { alt: "media", ...ALL }, 25 * 1024 * 1024);
       got = await readAttachment(bytes, mime, f.name ?? "");
     }
     return readableResult(f.name ?? "", got);
@@ -383,12 +392,10 @@ export function buildServer(opts: ServerOptions = {}): McpServer {
 const G = "https://www.googleapis.com/auth/";
 
 /**
- * A read-only account is refused before Google is called. Google would
- * refuse too, but with a 403 that reads like revoked access, and the model
- * would tell the human to reconnect. Credentials without a scope list
- * (written by hand, or by older code) go through, and the token decides.
+ * An account added before a scope existed (or with it unticked) is told to
+ * run add again, before Google is called: Google's 403 reads like revoked
+ * access. Credentials without a scope list go through, and the token decides.
  */
-/** Read an account's stored scopes; an account added before a scope existed must be added again. */
 async function ensureScope(email: string, scope: string, what: string): Promise<void> {
   const scopes = (await auth.loadCredentials(email)).scopes ?? [];
   if (scopes.length && !scopes.includes(`${G}${scope}`)) {
@@ -432,11 +439,19 @@ const GOOGLE_EXPORTS: Record<string, { mime: string; ext: string }> = {
   [DRIVE_TYPES.presentation]: { mime: "text/plain", ext: "txt" },
   [DRIVE_TYPES.spreadsheet]: { mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ext: "xlsx" },
 };
+/** An uploader sets the mime type; only a plain type/subtype is passed on. */
+const safeMime = (m?: string) => (m && /^[\w.+-]{1,80}\/[\w.+-]{1,120}$/.test(m) ? m : "unknown");
 interface DriveFile {
-  id?: string; name?: string; mimeType?: string; modifiedTime?: string; size?: string; webViewLink?: string;
+  id?: string; name?: string; mimeType?: string; modifiedTime?: string; size?: string; webViewLink?: string; ownedByMe?: boolean;
   owners?: Array<{ emailAddress?: string }>; shortcutDetails?: { targetId?: string };
 }
 
+/**
+ * A read-only account is refused before Google is called. Google would
+ * refuse too, but with a 403 that reads like revoked access, and the model
+ * would tell the human to reconnect. Credentials without a scope list
+ * (written by hand, or by older code) go through, and the token decides.
+ */
 async function ensureWritable(email: string, scope: string): Promise<void> {
   const scopes = (await auth.loadCredentials(email)).scopes ?? [];
   if (scopes.length && !scopes.includes(`${G}${scope}`)) {

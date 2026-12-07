@@ -79,9 +79,13 @@ export interface InjectionResult {
 
 export function detectInjection(text: string | null | undefined): InjectionResult {
   if (!text) return { detected: false, note: null };
+  // Words joined by - _ . or + instead of spaces ("ignore-previous-
+  // instructions" as a file name) read the same to a model, so they are
+  // scanned as spaces too. Found in review of the Drive search results.
+  const spaced = text.replace(/[-_.+]+/g, " ");
 
   for (const { pattern, label } of INJECTION_PATTERNS) {
-    if (pattern.test(text)) {
+    if (pattern.test(text) || (spaced !== text && pattern.test(spaced))) {
       return { detected: true, note: `Suspected ${label}` };
     }
   }
