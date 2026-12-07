@@ -134,8 +134,11 @@ describe("readAttachment", () => {
     await expect(readAttachment(big, "image/png", "x.png")).rejects.toThrow(/5 MB/);
   });
 
-  test("a parse that runs past the time limit is stopped, not waited on", async () => {
-    await expect(readAttachment(pdf(), "application/pdf", "a.pdf", { timeoutMs: 1 })).rejects.toThrow(/did not finish/);
+  test("a parse that runs past the time limit is stopped, and the next one still runs", async () => {
+    const stopped = readAttachment(pdf(), "application/pdf", "a.pdf", { timeoutMs: 1 });
+    const next = readAttachment(strToU8("ok"), "text/plain", "a.txt");
+    await expect(stopped).rejects.toThrow(/did not finish/);
+    expect((await next).kind === "text").toBe(true);
   });
 
   test("a Word document is known by its type even without the extension", async () => {
