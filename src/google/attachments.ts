@@ -7,21 +7,31 @@
 // An image cannot be marked; the model reads whatever is drawn in it, which
 // is why nothing a model reads can send mail without the human's yes.
 //
-// .docx and .xlsx are zip files of XML: unzipped with fflate and read with a
-// few regexes, the approach other Google MCP servers take, rather than a
-// full Office parser. A zip can be a bomb (a few KB that inflate to
-// gigabytes), so only the needed entries are inflated, each with a cap.
+// Parsing runs in a worker thread with a memory cap and a time limit, and
+// the worker is killed when either runs out. Found in review: one crafted
+// file could otherwise freeze the whole stdio server (a regex gone
+// quadratic, a zip whose header understates its size, a PDF that inflates
+// its own streams without end) or crash it out of memory. The local limits
+// below still matter, so that ordinary large files finish, but the worker is
+// what makes any parser bug cost one failed call instead of the server.
+//
+// .docx and .xlsx are zip files of XML: unzipped with fflate and read with
+// linear scans (indexOf and split, regexes only with bounded classes),
+// rather than a full Office parser.
 
+import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import { unzipSync } from "fflate";
 
 export const MAX_TEXT_CHARS = 12_000;
 const MAX_ENTRY_BYTES = 20 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024; // the Anthropic API refuses larger images
+const MAX_PDF_PAGES = 50;
+const WORKER_TIMEOUT = 20_000;
+const WORKER_MEMORY_MB = 256;
 
 export type Readable =
   | { kind: "image"; mimeType: string; base64: string }
   | { kind: "text"; format: string; text: string; truncated: boolean; pages?: number; note?: string };
-
-const IMAGE = /^image\/(png|jpeg|gif|webp)$/i;
 
 const ext = (filename: string) => (/\.([a-z0-9]+)$/i.exec(filename)?.[1] ?? "").toLowerCase();
 
@@ -31,38 +41,111 @@ function text(format: string, raw: string, extra: { pages?: number; note?: strin
 }
 
 /**
- * The type is decided from the name and the declared type together, and
- * checked against the bytes where that is cheap (a PDF starts with %PDF, a
- * zip with PK): a sender controls both labels.
+ * The type the bytes say, not the label. A mismatched media type makes the
+ * API refuse the image, and the refused result stays in the conversation.
  */
-export async function readAttachment(bytes: Uint8Array, mimeType: string, filename: string): Promise<Readable> {
-  const e = ext(filename);
-  const head = Buffer.from(bytes.subarray(0, 4)).toString("latin1");
-
-  if (IMAGE.test(mimeType)) {
-    return { kind: "image", mimeType: mimeType.toLowerCase(), base64: Buffer.from(bytes).toString("base64") };
-  }
-  if (e === "pdf" || /pdf/i.test(mimeType)) {
-    if (head !== "%PDF") throw new Error("it is labelled a PDF but is not one");
-    const { extractText } = await import("unpdf");
-    const { text: t, totalPages } = await extractText(new Uint8Array(bytes), { mergePages: true });
-    const body = String(t ?? "");
-    if (!body.trim()) {
-      return text("pdf", "", { pages: totalPages, note: "No extractable text: probably a scanned PDF, so the words are pixels. Say so rather than guess its contents." });
-    }
-    return text("pdf", body, { pages: totalPages });
-  }
-  if (e === "docx" || e === "xlsx") {
-    if (head.slice(0, 2) !== "PK") throw new Error(`it is labelled .${e} but is not a zip file`);
-    return e === "docx" ? text("docx", docxText(bytes)) : text("xlsx", xlsxText(bytes));
-  }
-  if (e === "csv" || e === "txt" || e === "md" || /^text\/(plain|csv|markdown)$/i.test(mimeType)) {
-    return text(e || "text", new TextDecoder("utf-8", { fatal: false }).decode(bytes));
-  }
-  throw new Error(`${mimeType || "this type"} (.${e || "?"}) cannot be read here. PDFs, images, .docx, .xlsx, .csv and plain text can.`);
+function imageType(b: Uint8Array): string | undefined {
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "image/png";
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
+  const s = Buffer.from(b.subarray(0, 12)).toString("latin1");
+  if (s.startsWith("GIF8")) return "image/gif";
+  if (s.startsWith("RIFF") && s.slice(8) === "WEBP") return "image/webp";
+  return undefined;
 }
 
-/** Only the entries asked for are inflated, each capped. */
+/**
+ * Read an attachment in a worker. Rejects on a parse error, on the time
+ * limit, and when the worker dies (out of memory). Never hangs the caller.
+ */
+export function readAttachment(
+  bytes: Uint8Array, mimeType: string, filename: string, opts: { timeoutMs?: number } = {},
+): Promise<Readable> {
+  return new Promise((resolve, reject) => {
+    // The worker runs this same file; see the bottom.
+    const w = new Worker(new URL(import.meta.url), {
+      workerData: { porterAttachment: true, bytes, mimeType, filename },
+      resourceLimits: { maxOldGenerationSizeMb: WORKER_MEMORY_MB, maxYoungGenerationSizeMb: 32 },
+      // Not the parent's flags: found by the smoke test, a flag such as
+      // --input-type (or a host's own) made the worker fail to load at all.
+      execArgv: [],
+    });
+    let done = false;
+    const finish = (f: () => void) => { if (!done) { done = true; clearTimeout(timer); f(); void w.terminate(); } };
+    const timer = setTimeout(() => finish(() => reject(new Error("reading the attachment did not finish in time, so it was stopped"))), opts.timeoutMs ?? WORKER_TIMEOUT);
+    w.once("message", (m: { ok?: Readable; err?: string }) => finish(() => (m.ok ? resolve(m.ok) : reject(new Error(m.err ?? "the attachment could not be read")))));
+    w.once("error", () => finish(() => reject(new Error("the attachment could not be read: the reader ran out of memory or failed"))));
+    w.once("exit", () => finish(() => reject(new Error("the attachment reader stopped without an answer"))));
+  });
+}
+
+const DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+const XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+/**
+ * The type is decided from the name and the declared type together, and
+ * checked against the bytes (a PDF starts with %PDF, a zip with PK, an
+ * image with its magic number): a sender controls both labels. Errors name
+ * only the extension, which is [a-z0-9], never the sender's mime type.
+ */
+export async function parseAttachment(bytes: Uint8Array, mimeType: string, filename: string): Promise<Readable> {
+  const e = ext(filename);
+  const head = Buffer.from(bytes.subarray(0, 4)).toString("latin1");
+  const declared = mimeType.toLowerCase();
+
+  if (declared.startsWith("image/") || ["png", "jpg", "jpeg", "gif", "webp"].includes(e)) {
+    const real = imageType(bytes);
+    if (!real) throw new Error("it is labelled an image but is not a PNG, JPEG, GIF or WEBP");
+    if (bytes.length > MAX_IMAGE_BYTES) throw new Error("the image is larger than 5 MB, too large to pass to the model");
+    return { kind: "image", mimeType: real, base64: Buffer.from(bytes).toString("base64") };
+  }
+  if (e === "pdf" || declared === "application/pdf") {
+    if (head !== "%PDF") throw new Error("it is labelled a PDF but is not one");
+    return pdfText(bytes);
+  }
+  const office = e === "docx" || declared === DOCX ? "docx" : e === "xlsx" || declared === XLSX ? "xlsx" : undefined;
+  if (office) {
+    if (head.slice(0, 2) !== "PK") throw new Error(`it is labelled .${office} but is not a zip file`);
+    return office === "docx" ? text("docx", docxText(bytes)) : text("xlsx", xlsxText(bytes));
+  }
+  if (e === "csv" || e === "txt" || e === "md" || /^text\/(plain|csv|markdown)$/.test(declared)) {
+    return text(e || "text", new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, MAX_TEXT_CHARS * 4)));
+  }
+  throw new Error(`.${e || "?"} files cannot be read here. PDFs, images, .docx, .xlsx, .csv and plain text can.`);
+}
+
+/** Page by page, stopping at the page cap or once there is enough text. */
+async function pdfText(bytes: Uint8Array): Promise<Readable> {
+  const { getDocumentProxy } = await import("unpdf");
+  let doc;
+  try {
+    // unpdf's serverless pdf.js build has no eval path to switch off (no
+    // isEvalSupported in it), and with the data passed in it fetches nothing.
+    doc = await getDocumentProxy(new Uint8Array(bytes));
+  } catch {
+    throw new Error("the PDF could not be opened"); // pdf.js messages are not passed on
+  }
+  let out = "";
+  const last = Math.min(doc.numPages, MAX_PDF_PAGES);
+  for (let n = 1; n <= last && out.length <= MAX_TEXT_CHARS; n++) {
+    const content = await (await doc.getPage(n)).getTextContent();
+    for (const item of content.items) {
+      if ("str" in item) out += item.str + (item.hasEOL ? "\n" : "");
+    }
+    out += "\n\n";
+  }
+  if (!out.trim()) {
+    return text("pdf", "", { pages: doc.numPages, note: "No extractable text: probably a scanned PDF, so the words are pixels. Say so rather than guess its contents." });
+  }
+  const note = doc.numPages > last && out.length <= MAX_TEXT_CHARS ? `Only the first ${last} of ${doc.numPages} pages were read.` : undefined;
+  return text("pdf", out, { pages: doc.numPages, ...(note ? { note } : {}) });
+}
+
+/**
+ * Only the entries asked for are inflated, each capped by its declared size.
+ * A header that understates the size bounds memory (fflate allocates what
+ * the header says and drops the rest) but not time; the worker's time limit
+ * covers that.
+ */
 function entries(bytes: Uint8Array, want: (name: string) => boolean): Record<string, string> {
   let total = 0;
   const files = unzipSync(bytes, {
@@ -79,57 +162,120 @@ function entries(bytes: Uint8Array, want: (name: string) => boolean): Record<str
   return Object.fromEntries(Object.entries(files).map(([k, v]) => [k, dec.decode(v)]));
 }
 
-const unxml = (s: string) =>
-  s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
-    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
-    .replace(/&amp;/g, "&");
+const NAMED: Record<string, string> = { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
 
-/** Paragraphs as lines, tabs as tabs, text runs joined. */
+/** One pass, so "&amp;lt;" stays "&lt;" and "&#38;amp;" stays "&amp;". */
+export const unxml = (s: string) =>
+  s.replace(/&(lt|gt|quot|apos|amp|#\d{1,7}|#x[0-9a-f]{1,6});/gi, (m, k: string) => {
+    if (k[0] !== "#") return NAMED[k.toLowerCase()] ?? m;
+    const cp = k[1] === "x" || k[1] === "X" ? parseInt(k.slice(2), 16) : Number(k.slice(1));
+    return cp <= 0x10ffff ? String.fromCodePoint(cp) : "�";
+  });
+
+/** The pieces between each <tag ...> and the next </tag>, scanned linearly. */
+function elements(xml: string, tag: string): Array<{ attrs: string; inner: string }> {
+  const out: Array<{ attrs: string; inner: string }> = [];
+  const open = `<${tag}`;
+  const close = `</${tag}>`;
+  // Every search starts past the last one, and a close tag found ahead is
+  // kept for the next element, so the scan stays linear even when closes
+  // are missing (a quadratic rescan was the review's hang).
+  let end = -2; // -2: not searched yet; -1: none left
+  let i = xml.indexOf(open);
+  while (i !== -1) {
+    const after = xml[i + open.length];
+    if (after !== " " && after !== ">" && after !== "/" && after !== "\t" && after !== "\n" && after !== "\r") {
+      i = xml.indexOf(open, i + 1); // <rows, <col: a different tag
+      continue;
+    }
+    const gt = xml.indexOf(">", i);
+    if (gt === -1) break;
+    const attrs = xml.slice(i + open.length, gt);
+    if (attrs.endsWith("/")) {
+      out.push({ attrs: attrs.slice(0, -1), inner: "" });
+      i = xml.indexOf(open, gt);
+      continue;
+    }
+    const next = xml.indexOf(open, gt);
+    if (end !== -1 && end < gt) end = xml.indexOf(close, gt);
+    // An element missing its close ends where the next one starts.
+    const stop = end === -1 ? (next === -1 ? xml.length : next) : next !== -1 && next < end ? next : end;
+    out.push({ attrs, inner: xml.slice(gt + 1, stop) });
+    i = next;
+  }
+  return out;
+}
+
+/** The text of every <t> (or <w:t>) run inside, joined. */
+const runs = (xml: string, tag: string) => elements(xml, tag).map((e) => unxml(e.inner.replace(/<[^<>]*>/g, ""))).join("");
+
+/**
+ * Paragraphs as lines, tabs as tabs, text runs joined. Deleted revisions
+ * are dropped; text formatted as hidden still comes through, datamarked
+ * like the rest, since telling it apart means parsing run properties.
+ */
 export function docxText(bytes: Uint8Array): string {
   const xml = entries(bytes, (n) => n === "word/document.xml")["word/document.xml"];
   if (xml === undefined) throw new Error("no word/document.xml: not a Word document");
-  return unxml(
-    xml.replace(/<w:tab\/>/g, "\t").replace(/<w:br\/>/g, "\n").replace(/<\/w:p>/g, "\n")
-      .replace(/<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>/g, "\u0001$1\u0002")
-      .replace(/<[^>]+>/g, "")
-      .replace(/\u0001([^\u0002]*)\u0002/g, "$1"),
-  );
+  let out = "";
+  for (const p of elements(xml, "w:p")) {
+    if (out.length > MAX_TEXT_CHARS) break;
+    out += unxml(
+      p.inner.replace(/<w:delText\b[^<>]*>[^<]*<\/w:delText>/g, "")
+        .replace(/<w:tab\/>/g, "\t").replace(/<w:br\/>/g, "\n")
+        .replace(/<[^<>]*>/g, ""),
+    ) + "\n";
+  }
+  return out;
 }
 
-/** Each sheet under its name, rows as tab-separated cells. */
+const EXCEL_LAST_COLUMN = 16_383; // XFD, counting from zero
+
+/**
+ * Each sheet under its name, rows as tab-separated cells. Built up to the
+ * text cap and no further: a tiny row can name column XFD and ask for
+ * sixteen thousand cells of padding.
+ */
 export function xlsxText(bytes: Uint8Array): string {
   const files = entries(bytes, (n) => n === "xl/sharedStrings.xml" || n === "xl/workbook.xml" || /^xl\/worksheets\/sheet\d+\.xml$/.test(n));
-  const shared = [...(files["xl/sharedStrings.xml"] ?? "").matchAll(/<si>([\s\S]*?)<\/si>/g)]
-    .map((m) => unxml([...m[1]!.matchAll(/<t(?:\s[^>]*)?>([^<]*)<\/t>/g)].map((t) => t[1]).join("")));
-  const names = [...(files["xl/workbook.xml"] ?? "").matchAll(/<sheet\b[^>]*\bname="([^"]*)"/g)].map((m) => unxml(m[1]!));
+  const shared = elements(files["xl/sharedStrings.xml"] ?? "", "si").map((si) => runs(si.inner, "t"));
+  // ponytail: names matched by position; reordered sheets need workbook.xml.rels.
+  const names = elements(files["xl/workbook.xml"] ?? "", "sheet").map((s) => unxml(/\bname="([^"]*)"/.exec(s.attrs)?.[1] ?? ""));
   const sheets = Object.keys(files).filter((k) => k.startsWith("xl/worksheets/"))
     .sort((a, b) => Number(/(\d+)\.xml$/.exec(a)![1]) - Number(/(\d+)\.xml$/.exec(b)![1]));
   if (!sheets.length) throw new Error("no worksheets: not an Excel workbook");
 
-  return sheets.map((k, i) => {
-    const rows = [...files[k]!.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/g)].map((row) => {
+  let out = "";
+  for (const [i, k] of sheets.entries()) {
+    if (out.length > MAX_TEXT_CHARS) break;
+    out += `${i ? "\n\n" : ""}# ${names[i] || `Sheet ${i + 1}`}`;
+    for (const row of elements(files[k]!, "row")) {
+      if (out.length > MAX_TEXT_CHARS) break;
       // Empty cells are left out of the file, so each cell is placed by its
       // reference (C5 is the third column); in order, columns would shift.
       const cells: string[] = [];
-      for (const c of row[1]!.matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
-        const attrs = c[1] ?? "";
-        const inner = c[2] ?? "";
-        const type = /\bt="([^"]*)"/.exec(attrs)?.[1];
-        const ref = /\br="([A-Z]+)\d+"/.exec(attrs)?.[1];
+      for (const c of elements(row.inner, "c")) {
+        const type = /\bt="([^"]*)"/.exec(c.attrs)?.[1];
+        const ref = /\br="([A-Z]{1,3})\d+"/.exec(c.attrs)?.[1];
         const col = ref ? [...ref].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1 : cells.length;
-        if (col > 16_384) continue; // past Excel's last column: not a real cell
-        let value: string;
-        if (type === "inlineStr") value = unxml([...inner.matchAll(/<t(?:\s[^>]*)?>([^<]*)<\/t>/g)].map((t) => t[1]).join(""));
-        else {
-          const v = /<v>([^<]*)<\/v>/.exec(inner)?.[1] ?? "";
-          value = type === "s" ? (shared[Number(v)] ?? "") : unxml(v);
-        }
+        if (col > EXCEL_LAST_COLUMN) continue; // not a real cell
+        const value = type === "inlineStr" ? runs(c.inner, "t")
+          : type === "s" ? (shared[Number(/<v>([^<]*)<\/v>/.exec(c.inner)?.[1])] ?? "")
+          : unxml(/<v>([^<]*)<\/v>/.exec(c.inner)?.[1] ?? "");
         while (cells.length < col) cells.push("");
         cells[col] = value;
       }
-      return cells.join("\t");
-    });
-    return `# ${names[i] ?? `Sheet ${i + 1}`}\n${rows.join("\n")}`;
-  }).join("\n\n");
+      out += "\n" + cells.join("\t");
+    }
+  }
+  return out;
+}
+
+// ─── In the worker ──────────────────────────────────────────────────────────
+if (!isMainThread && (workerData as { porterAttachment?: boolean } | null)?.porterAttachment) {
+  const d = workerData as { bytes: Uint8Array; mimeType: string; filename: string };
+  parseAttachment(d.bytes, d.mimeType, d.filename).then(
+    (ok) => parentPort!.postMessage({ ok }),
+    (e) => parentPort!.postMessage({ err: e instanceof Error ? e.message : "the attachment could not be read" }),
+  );
 }

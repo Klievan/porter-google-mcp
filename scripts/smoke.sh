@@ -55,4 +55,19 @@ node --input-type=module -e "const m = await import('@napi-rs/keyring'); if (typ
 # The commands, under Node: dist/bin.js imports cli.js dynamically, and only
 # running it proves the build rewrote that import.
 node ./node_modules/.bin/porter-google-mcp help 2>&1 | grep -q "porter-google-mcp add" || { echo "smoke: help did not run"; exit 1; }
+# Attachments are parsed in a worker that loads its own file, so only
+# running it under Node proves the built path and resourceLimits work.
+node --input-type=module -e "
+const { readAttachment } = await import('./node_modules/porter-google-mcp/dist/google/attachments.js');
+const s = 'BT /F1 12 Tf 72 720 Td (smoke text) Tj ET';
+const objs = ['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>', '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>', '<< /Length ' + s.length + ' >>\\nstream\\n' + s + '\\nendstream', '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'];
+let out = '%PDF-1.4\\n'; const off = [];
+objs.forEach((o, i) => { off.push(out.length); out += (i + 1) + ' 0 obj\\n' + o + '\\nendobj\\n'; });
+const x = out.length;
+out += 'xref\\n0 6\\n0000000000 65535 f \\n' + off.map((n) => String(n).padStart(10, '0') + ' 00000 n \\n').join('') + 'trailer\\n<< /Size 6 /Root 1 0 R >>\\nstartxref\\n' + x + '\\n%%EOF\\n';
+const r = await readAttachment(new TextEncoder().encode(out), 'application/pdf', 'a.pdf');
+if (r.text !== 'smoke text') { console.error(r); process.exit(1); }
+const stopped = await readAttachment(new TextEncoder().encode(out), 'application/pdf', 'a.pdf', { timeoutMs: 1 }).then(() => false, () => true);
+if (!stopped) process.exit(1);
+" || { echo "smoke: attachment worker did not run under Node"; exit 1; }
 echo "smoke: installed tarball loads and serves in Node $(node --version) (from $root)"

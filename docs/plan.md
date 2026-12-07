@@ -340,9 +340,16 @@ imports them from Porter, so there is one copy, not two.
 6. **Done (2026-12-07):** `read_attachment` reads PDFs (unpdf), .docx and
    .xlsx (fflate plus regexes over the XML), .csv and plain text, and
    returns images as images. Text and filenames are datamarked and
-   scanned. A file whose bytes do not match its label is refused. Zip
-   entries are capped, against bombs. Both libraries are pinned exactly to
-   their previous release, since each had published a new one the same day.
+   scanned, the filename included. A file whose bytes do not match its
+   label is refused, images included (typed by their bytes, 5 MB at most).
+   Parsing runs in a worker thread with a 256 MB heap and a 20 second
+   limit, so a hostile file costs one failed call, never the server; the
+   review had found regexes that went quadratic, a row that asked for
+   16,384 cells of padding, and zip headers that understate their size.
+   The XML is now scanned linearly, output stops at the text cap, and PDFs
+   are read page by page, 50 pages at most. Both libraries are pinned
+   exactly to their previous release, since each had published a new one
+   the same day.
 7. Drive and Docs read (`drive.readonly`, re-consent per account).
 8. Sending attachments, with the approval showing each attachment.
 9. **Deferred (2026-12-07).** Remote use goes through Porter on stdio on

@@ -1,7 +1,7 @@
 /** Every document here is built in the test; nothing is a real file. */
 import { describe, expect, test } from "bun:test";
 import { strToU8, zipSync } from "fflate";
-import { MAX_TEXT_CHARS, readAttachment } from "./attachments.ts";
+import { docxText, MAX_TEXT_CHARS, readAttachment, unxml, xlsxText } from "./attachments.ts";
 
 const docx = (bodyXml: string) => zipSync({
   "[Content_Types].xml": strToU8("<Types/>"),
@@ -27,6 +27,47 @@ function pdf(): Uint8Array {
   return strToU8(out);
 }
 
+const sheet = (rows: string) => zipSync({ "xl/worksheets/sheet1.xml": strToU8(`<worksheet><sheetData>${rows}</sheetData></worksheet>`) });
+
+/**
+ * The review's hangs: each opener repeated with nothing to close it. A few
+ * MB of this took the old regexes minutes; a linear scan takes milliseconds.
+ */
+describe("hostile XML finishes quickly", () => {
+  const n = 400_000;
+  const cases: Array<[string, () => unknown]> = [
+    ["< repeated", () => docxText(docx("<".repeat(n)))],
+    ["<w:t repeated", () => docxText(docx("<w:p><w:t ".repeat(n)))],
+    ["<si> repeated", () => xlsxText(zipSync({ "xl/sharedStrings.xml": strToU8("<si>".repeat(n)), "xl/worksheets/sheet1.xml": strToU8("") }))],
+    ["<row> repeated", () => xlsxText(sheet("<row>".repeat(n)))],
+    ["<c> repeated", () => xlsxText(sheet("<row>" + "<c>".repeat(n)))],
+    ["<c with one > at the end", () => xlsxText(sheet("<row>" + "<c ".repeat(n) + ">"))],
+    ["<rows repeated, one > at the end", () => xlsxText(sheet("<rows".repeat(n) + ">"))],
+    ["<sheet repeated", () => xlsxText(zipSync({ "xl/workbook.xml": strToU8("<sheet ".repeat(n)), "xl/worksheets/sheet1.xml": strToU8("") }))],
+  ];
+  for (const [name, run] of cases) {
+    test(name, () => {
+      const t = performance.now();
+      run();
+      expect(performance.now() - t).toBeLessThan(2_000);
+    });
+  }
+
+  /** 25 bytes a row, each asking for sixteen thousand empty cells. */
+  test("rows naming the last column stop at the text cap", () => {
+    const t = performance.now();
+    const out = xlsxText(sheet('<row><c r="XFD1"><v>1</v></c></row>'.repeat(100_000)));
+    expect(performance.now() - t).toBeLessThan(2_000);
+    expect(out.length).toBeLessThan(MAX_TEXT_CHARS + 20_000);
+  });
+});
+
+describe("unxml", () => {
+  test("decodes once, and survives out-of-range numbers", () => {
+    expect(unxml("&amp;lt; &#38;amp; &#x41;&#66; &#9999999; &#99999999;")).toBe("&lt; &amp; AB \uFFFD &#99999999;");
+  });
+});
+
 describe("readAttachment", () => {
   test("a PDF's text", async () => {
     const r = await readAttachment(pdf(), "application/pdf", "invoice.pdf");
@@ -45,6 +86,15 @@ describe("readAttachment", () => {
   });
 
   /** Empty cells are left out of the file; placing by position would shift columns. */
+  test("inline strings, and cells without a reference, fall in order", () => {
+    const out = xlsxText(sheet('<row><c t="inlineStr"><is><t>a</t></is></c><c><v>2</v></c></row>'));
+    expect(out).toBe("# Sheet 1\na\t2");
+  });
+
+  test("deleted revisions in a Word document are dropped", () => {
+    expect(docxText(docx("<w:p><w:r><w:t>kept</w:t><w:delText>gone</w:delText></w:r></w:p>"))).toBe("kept\n");
+  });
+
   test("a workbook by sheet name, with shared strings and empty cells kept in place", async () => {
     const bytes = zipSync({
       "xl/workbook.xml": strToU8('<workbook><sheets><sheet name="Costs" sheetId="1"/></sheets></workbook>'),
@@ -64,10 +114,26 @@ describe("readAttachment", () => {
     expect(r.kind === "text" && r.text.length).toBe(MAX_TEXT_CHARS);
   });
 
-  test("an image comes back as an image", async () => {
-    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
-    const r = await readAttachment(png, "image/png", "scan.png");
-    expect(r).toEqual({ kind: "image", mimeType: "image/png", base64: Buffer.from(png).toString("base64") });
+  test("an image comes back as an image, typed by its bytes", async () => {
+    const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
+    const r = await readAttachment(jpeg, "image/png", "scan.png");
+    expect(r).toEqual({ kind: "image", mimeType: "image/jpeg", base64: Buffer.from(jpeg).toString("base64") });
+  });
+
+  /** The API refuses either, and the refused result stays in the conversation. */
+  test("an image that is not one, or is too large, is refused", async () => {
+    await expect(readAttachment(strToU8("<svg/>"), "image/png", "x.png")).rejects.toThrow(/not a PNG/);
+    const big = new Uint8Array(5 * 1024 * 1024 + 1); big.set([0x89, 0x50, 0x4e, 0x47]);
+    await expect(readAttachment(big, "image/png", "x.png")).rejects.toThrow(/5 MB/);
+  });
+
+  test("a parse that runs past the time limit is stopped, not waited on", async () => {
+    await expect(readAttachment(pdf(), "application/pdf", "a.pdf", { timeoutMs: 1 })).rejects.toThrow(/did not finish/);
+  });
+
+  test("a Word document is known by its type even without the extension", async () => {
+    const r = await readAttachment(docx("<w:p><w:r><w:t>Hi</w:t></w:r></w:p>"), "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "letter");
+    expect(r.kind === "text" && r.text).toBe("Hi");
   });
 
   /** A sender controls both the name and the declared type. */

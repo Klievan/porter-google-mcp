@@ -620,6 +620,13 @@ describe("reading attachments", () => {
     expect(res.content[1]).toEqual({ type: "image", data: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64"), mimeType: "image/png" });
   });
 
+  test("an index past the end says how many there are", async () => {
+    fakeGoogle();
+    const r = await call(await connect(), "read_attachment", { message_id: "att", attachment_index: 9, account: "one@example.com" });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("this message has 3");
+  });
+
   /** The id comes from Gmail, but it still goes into a URL path. */
   test("an attachment id that could change the path is refused", async () => {
     fakeGoogle();
