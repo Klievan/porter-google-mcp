@@ -21,8 +21,7 @@ const TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
 const USERINFO = "https://openidconnect.googleapis.com/v1/userinfo";
 
 const G = "https://www.googleapis.com/auth/";
-// Only what the tools use. Drive is added with the Drive tools (step 7),
-// with a fresh consent per account.
+// Only what the tools use.
 // Drive is read-only in both: no Porter tool writes to Drive. drive.file
 // would be the narrower scope, but it only reaches files Porter created,
 // so it cannot read an existing Doc. drive.readonly is a restricted scope:
@@ -156,7 +155,7 @@ export async function finishConsent(client: OAuthClient, req: ConsentRequest, co
   const harmless = (s: string) => req.scopes.includes(s) || s.endsWith(".readonly") || ["openid", "email", "profile", `${G}userinfo.email`, `${G}userinfo.profile`].includes(s);
   const extra = req.scopes.includes(SCOPES.readOnly[0]!) ? granted.filter((s) => !harmless(s)) : [];
   if (extra.length) {
-    throw new Error(`Google also granted ${extra.map((s) => s.replace(G, "")).join(", ")} from an earlier connection, so this token could write. To make the account read-only, remove Porter's access at myaccount.google.com/permissions (this also disconnects it from Porter) and run add --read-only again.`);
+    throw new Error(`Google also granted ${extra.map((s) => s.replace(G, "")).join(", ")} from an earlier connection, which was not asked for and may allow writing. To make the account read-only, remove Porter's access at myaccount.google.com/permissions (this also disconnects it from Porter) and run add --read-only again.`);
   }
 
   const who = await fetch(USERINFO, {

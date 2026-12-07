@@ -133,7 +133,7 @@ describe("finishConsent", () => {
   test("refuses a read-only request that came back with write scopes", async () => {
     const req = startConsent(client, REDIRECT, { readOnly: true });
     fakeGoogle({ access_token: "a", refresh_token: "r", scope: `${granted(true)} https://www.googleapis.com/auth/gmail.modify` }, { email: "ann@example.com" });
-    await expect(finishConsent(client, req, "code")).rejects.toThrow(/could write/);
+    await expect(finishConsent(client, req, "code")).rejects.toThrow(/may allow writing/);
     expect(await listAccounts().catch(() => [])).toEqual([]);
   });
 

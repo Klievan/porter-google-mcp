@@ -741,6 +741,15 @@ describe("Drive", () => {
     expect(urls.some((u) => u.includes("alt=media"))).toBe(false); // refused on the size Drive reported
   });
 
+  /** The fall-through is what keeps a real revoked grant reported as one. */
+  test("a 403 with an unknown reason still reads as lost access", async () => {
+    fakeGoogle();
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
+      String(input).includes("/drive/v3/") ? new Response(JSON.stringify({ error: { errors: [{ reason: "somethingNew" }] } }), { status: 403 }) : real(input, init)) as typeof fetch;
+    expect((await read(DOC)).text).toMatch(/reconnect|revoked|expired/i);
+  });
+
   /** Added before Drive existed: Google would answer with a 403 that reads like revoked access. */
   test("an account without the Drive grant is told to add it again, and Drive is not asked", async () => {
     await auth.saveCredentials({ email: "old@example.com", clientId: "c", clientSecret: "s", refreshToken: "r",
@@ -748,6 +757,7 @@ describe("Drive", () => {
     fakeGoogle();
     const r = await call(await connect(), "read_drive_file", { file_id: DOC, account: "old@example.com" });
     expect(r.text).toContain("add again");
+    expect(r.text).toContain("without Drive access");
     expect(urls.some((u) => u.includes("/drive/"))).toBe(false);
   });
 });

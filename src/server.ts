@@ -244,6 +244,8 @@ export function buildServer(opts: ServerOptions = {}): McpServer {
     const files = (res.files ?? []).map((f) => ({
       id: f.id, name: datamark(f.name ?? ""), type: safeMime(f.mimeType), modified: f.modifiedTime,
       ...(f.size ? { size: Number(f.size) } : {}), owners: (f.owners ?? []).map((o) => o.emailAddress), link: f.webViewLink,
+      // ownedByMe is false for every shared-drive file, colleagues' included:
+      // the safe reading. An own file that others edited still shows as own.
       ...(f.ownedByMe === false ? { shared_by_others: true } : {}),
       ...(detectInjection(f.name ?? "").detected ? { injection_detected: true } : {}),
     }));
@@ -399,7 +401,7 @@ const G = "https://www.googleapis.com/auth/";
 async function ensureScope(email: string, scope: string, what: string): Promise<void> {
   const scopes = (await auth.loadCredentials(email)).scopes ?? [];
   if (scopes.length && !scopes.includes(`${G}${scope}`)) {
-    throw new Error(`${email} was connected before Porter could read ${what}. Run porter-google-mcp add again for it to grant access.`);
+    throw new Error(`${email} was connected without ${what} access (added before Porter read ${what}, or the box was unticked). Run porter-google-mcp add again for it to grant access.`);
   }
 }
 
@@ -440,7 +442,7 @@ const GOOGLE_EXPORTS: Record<string, { mime: string; ext: string }> = {
   [DRIVE_TYPES.spreadsheet]: { mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ext: "xlsx" },
 };
 /** An uploader sets the mime type; only a plain type/subtype is passed on. */
-const safeMime = (m?: string) => (m && /^[\w.+-]{1,80}\/[\w.+-]{1,120}$/.test(m) ? m : "unknown");
+const safeMime = (m?: string) => (m && /^[\w.+-]{1,40}\/[\w.+-]{1,80}$/.test(m) && !detectInjection(m).detected ? m : "unknown");
 interface DriveFile {
   id?: string; name?: string; mimeType?: string; modifiedTime?: string; size?: string; webViewLink?: string; ownedByMe?: boolean;
   owners?: Array<{ emailAddress?: string }>; shortcutDetails?: { targetId?: string };
